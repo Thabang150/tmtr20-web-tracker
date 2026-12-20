@@ -56,7 +56,7 @@ export async function sendPasswordResetEmail(
   }
 
   const resetUrl = new URL('/reset-password', frontendUrl);
-  resetUrl.searchParams.set('token', token);
+  resetUrl.hash = new URLSearchParams({ token }).toString();
   const encodedResetUrl = escapeHtml(resetUrl.toString());
 
   await createTransporter().sendMail({
