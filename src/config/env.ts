@@ -17,6 +17,7 @@ const envSchema = z.object({
   SMTP_USER: z.string().optional(),
   SMTP_PASSWORD: z.string().optional(),
   REPORT_EMAIL_FROM: z.string().email().optional(),
+  FRONTEND_BASE_URL: z.string().url().optional(),
   REPORT_SCHEDULER_ENABLED: z.enum(['true', 'false']).default('false').transform((value) => value === 'true'),
   REPORT_SCHEDULER_CRON: z.string().default('0 2 1 * *'),
 });

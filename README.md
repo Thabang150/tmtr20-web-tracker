@@ -45,9 +45,12 @@ All authentication routes are under `/api/auth`:
 - `POST /login` returns an access token and refresh token.
 - `POST /refresh` rotates a refresh token and revokes the previous one.
 - `POST /logout` revokes the supplied refresh token.
+- `POST /forgot-password` sends password-reset instructions when an active account exists. It always returns the same generic success response.
+- `POST /reset-password` accepts a single-use reset token and a new password, then revokes active refresh tokens.
 - `GET /me` requires `Authorization: Bearer <accessToken>`.
 
 Access tokens are short-lived. Refresh tokens are persisted as SHA-256 hashes and expire after seven days. Passwords are hashed with bcrypt and never returned in API responses.
+Password-reset tokens are random, stored only as SHA-256 hashes, expire after 30 minutes, and are single-use. The reset operation uses a MongoDB transaction; configure `MONGODB_URI` for a replica-set deployment such as MongoDB Atlas.
 
 Example registration:
 
@@ -257,7 +260,10 @@ SMTP_SECURE=false
 SMTP_USER=your-smtp-user
 SMTP_PASSWORD=your-smtp-password
 REPORT_EMAIL_FROM=reports@example.com
+FRONTEND_BASE_URL=https://your-frontend.example.com
 ```
+
+`FRONTEND_BASE_URL` is used to build the `/reset-password` link and must use HTTPS in production. Password recovery requires the SMTP settings above and this frontend URL. SMTP STARTTLS is required when `SMTP_SECURE=false`; delivery fails rather than falling back to plaintext.
 
 ## Monthly Scheduler
 
@@ -295,7 +301,8 @@ This repository includes `render.yaml` for a Blueprint deployment and `Dockerfil
 	 - `CORS_ORIGIN`: the exact frontend origin, such as `https://app.example.com`. Use comma-separated origins for more than one frontend.
 	 - `TRACKING_SCRIPT_URL`: `https://<your-render-service>.onrender.com/tracker.js`.
 	 - `TRACKING_API_URL`: `https://<your-render-service>.onrender.com/api/track`.
-	 - SMTP variables only if report email is enabled.
+	 - `FRONTEND_BASE_URL`: the public frontend origin used in password-reset links.
+	 - SMTP variables for password recovery and report email.
 5. In MongoDB Atlas, add Render's outbound access as allowed network access. For an initial deployment, `0.0.0.0/0` works technically but should be restricted when your hosting network policy allows it.
 6. Confirm the deployment health check at `https://<your-render-service>.onrender.com/health`.
 7. Confirm the tracker file at `https://<your-render-service>.onrender.com/tracker.js`.

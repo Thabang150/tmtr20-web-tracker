@@ -1,7 +1,14 @@
 import type { RequestHandler } from 'express';
+import { logger } from '../config/logger.js';
 import { AppError } from '../middleware/error-handler.js';
 import * as authService from '../services/auth.service.js';
-import { loginSchema, refreshSchema, registerSchema } from '../validators/auth.validators.js';
+import {
+  forgotPasswordSchema,
+  loginSchema,
+  refreshSchema,
+  registerSchema,
+  resetPasswordSchema,
+} from '../validators/auth.validators.js';
 
 export const register: RequestHandler = async (request, response, next) => {
   try {
@@ -54,6 +61,44 @@ export const logout: RequestHandler = async (request, response, next) => {
 
     await authService.logout(input.data.refreshToken);
     response.json({ success: true, data: null, message: 'Logout successful' });
+  } catch (error) {
+    next(error);
+  }
+};
+
+export const forgotPassword: RequestHandler = async (request, response, next) => {
+  const input = forgotPasswordSchema.safeParse(request.body);
+  if (!input.success) {
+    next(new AppError(400, 'VALIDATION_ERROR', 'Request body is invalid'));
+    return;
+  }
+
+  response.json({
+    success: true,
+    data: null,
+    message: 'If an account exists for this email address, password reset instructions will be sent.',
+  });
+
+  setImmediate(() => {
+    void authService.requestPasswordReset(input.data.email).catch(() => {
+      logger.error('Password recovery request could not be processed');
+    });
+  });
+};
+
+export const resetPassword: RequestHandler = async (request, response, next) => {
+  try {
+    const input = resetPasswordSchema.safeParse(request.body);
+    if (!input.success) {
+      throw new AppError(400, 'VALIDATION_ERROR', 'Request body is invalid');
+    }
+
+    await authService.resetPassword(input.data);
+    response.json({
+      success: true,
+      data: null,
+      message: 'Password reset successfully. Please sign in with your new password.',
+    });
   } catch (error) {
     next(error);
   }

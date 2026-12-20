@@ -39,6 +39,8 @@ services:
         sync: false
       - key: REPORT_EMAIL_FROM
         sync: false
+      - key: FRONTEND_BASE_URL
+        sync: false
       - key: REPORT_SCHEDULER_ENABLED
         value: 'false'
       - key: REPORT_SCHEDULER_CRON
