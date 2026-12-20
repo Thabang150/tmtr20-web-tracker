@@ -67,23 +67,28 @@ export async function refresh(refreshToken: string): Promise<AuthResponse> {
     throw new AppError(401, 'INVALID_REFRESH_TOKEN', 'Invalid or expired refresh token');
   }
 
-  const storedToken = await RefreshTokenModel.findOne({
-    tokenId: payload.jti,
-    userId: payload.sub,
-    revokedAt: { $exists: false },
-  });
-
-  if (!storedToken || storedToken.expiresAt <= new Date() || storedToken.tokenHash !== hashToken(refreshToken)) {
-    throw new AppError(401, 'INVALID_REFRESH_TOKEN', 'Invalid or expired refresh token');
-  }
-
   const user = await UserModel.findById(payload.sub);
   if (!user || user.status !== 'ACTIVE') {
     throw new AppError(401, 'INVALID_REFRESH_TOKEN', 'Invalid or expired refresh token');
   }
 
-  storedToken.revokedAt = new Date();
-  await storedToken.save();
+  const now = new Date();
+  const storedToken = await RefreshTokenModel.findOneAndUpdate(
+    {
+      tokenId: payload.jti,
+      userId: payload.sub,
+      tokenHash: hashToken(refreshToken),
+      revokedAt: { $exists: false },
+      expiresAt: { $gt: now },
+    },
+    { $set: { revokedAt: now } },
+    { new: false },
+  );
+
+  if (!storedToken) {
+    throw new AppError(401, 'INVALID_REFRESH_TOKEN', 'Invalid or expired refresh token');
+  }
+
   return issueTokens(user);
 }
 
