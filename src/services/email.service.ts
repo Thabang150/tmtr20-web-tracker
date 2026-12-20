@@ -1,5 +1,7 @@
-import nodemailer from 'nodemailer';
+import { readFile } from 'node:fs/promises';
+import { Resend } from 'resend';
 import { env } from '../config/env.js';
+import { logger } from '../config/logger.js';
 import { AppError } from '../middleware/error-handler.js';
 import type { MonthlyReportDocument } from '../models/monthly-report.model.js';
 
@@ -8,17 +10,20 @@ interface EmailWebsite {
   domain: string;
 }
 
+const resendClient = env.RESEND_API_KEY ? new Resend(env.RESEND_API_KEY) : null;
+
 export async function sendMonthlyReport(
   recipient: string,
   report: MonthlyReportDocument,
   website: EmailWebsite,
   pdfPath: string,
-): Promise<void> {
+): Promise<string> {
   const period = `${formatDate(report.periodStart)} to ${formatDate(report.periodEnd)}`;
   const overview = getOverview(report);
+  const attachment = await readFile(pdfPath);
 
-  await createTransporter().sendMail({
-    from: env.REPORT_EMAIL_FROM,
+  return sendWithResend({
+    from: getConfiguredFromAddress(),
     to: recipient,
     subject: `TMTR20 monthly report: ${website.name} (${period})`,
     text: [
@@ -37,7 +42,7 @@ export async function sendMonthlyReport(
       '',
       'TMTR20 Website Intelligence',
     ].join('\n'),
-    attachments: [{ filename: pdfPath.split(/[\\/]/).pop() ?? 'TMTR20-report.pdf', path: pdfPath }],
+    attachments: [{ filename: pdfPath.split(/[\\/]/).pop() ?? 'TMTR20-report.pdf', content: attachment }],
   });
 }
 
@@ -45,7 +50,7 @@ export async function sendPasswordResetEmail(
   recipient: string,
   token: string,
   expiresInMinutes: number,
-): Promise<void> {
+): Promise<string> {
   if (!env.FRONTEND_BASE_URL) {
     throw new AppError(503, 'EMAIL_NOT_CONFIGURED', 'Password recovery email delivery is not configured');
   }
@@ -59,8 +64,8 @@ export async function sendPasswordResetEmail(
   resetUrl.hash = new URLSearchParams({ token }).toString();
   const encodedResetUrl = escapeHtml(resetUrl.toString());
 
-  await createTransporter().sendMail({
-    from: env.REPORT_EMAIL_FROM,
+  return sendWithResend({
+    from: getConfiguredFromAddress(),
     to: recipient,
     subject: 'Reset your TMTR20 password',
     text: [
@@ -108,18 +113,60 @@ export async function sendPasswordResetEmail(
   });
 }
 
-function createTransporter() {
-  if (!env.SMTP_HOST || !env.SMTP_USER || !env.SMTP_PASSWORD || !env.REPORT_EMAIL_FROM) {
-    throw new AppError(503, 'EMAIL_NOT_CONFIGURED', 'SMTP email delivery is not configured');
+async function sendWithResend(email: Parameters<Resend['emails']['send']>[0]): Promise<string> {
+  if (!resendClient) {
+    throw new AppError(503, 'EMAIL_NOT_CONFIGURED', 'Email delivery is not configured');
   }
 
-  return nodemailer.createTransport({
-    host: env.SMTP_HOST,
-    port: env.SMTP_PORT,
-    secure: env.SMTP_SECURE,
-    requireTLS: !env.SMTP_SECURE,
-    auth: { user: env.SMTP_USER, pass: env.SMTP_PASSWORD },
-  });
+  try {
+    const { data, error } = await resendClient.emails.send(email);
+    if (error) {
+      logger.error(
+        { provider: 'resend', error: getSafeProviderDiagnostics(error) },
+        'Resend rejected an email request',
+      );
+      throw new AppError(503, 'EMAIL_DELIVERY_FAILED', 'Email delivery could not be completed');
+    }
+
+    if (!data?.id) {
+      logger.error({ provider: 'resend' }, 'Resend accepted no email ID in its response');
+      throw new AppError(503, 'EMAIL_DELIVERY_FAILED', 'Email delivery could not be completed');
+    }
+
+    return data.id;
+  } catch (error) {
+    if (error instanceof AppError) throw error;
+
+    logger.error(
+      { provider: 'resend', error: getSafeProviderDiagnostics(error) },
+      'Resend email request failed',
+    );
+    throw new AppError(503, 'EMAIL_DELIVERY_FAILED', 'Email delivery could not be completed');
+  }
+}
+
+function getConfiguredFromAddress(): string {
+  if (!resendClient || !env.RESEND_FROM_EMAIL) {
+    throw new AppError(503, 'EMAIL_NOT_CONFIGURED', 'Email delivery is not configured');
+  }
+  return env.RESEND_FROM_EMAIL;
+}
+
+function getSafeProviderDiagnostics(error: unknown): Record<string, string | number> {
+  if (typeof error !== 'object' || error === null) return { errorType: typeof error };
+
+  const details = error as { name?: unknown; statusCode?: unknown; code?: unknown };
+  const diagnostics: Record<string, string | number> = {};
+  if (typeof details.name === 'string' && /^[A-Za-z0-9_]{1,64}$/.test(details.name)) {
+    diagnostics.errorName = details.name;
+  }
+  if (typeof details.statusCode === 'number' && Number.isInteger(details.statusCode)) {
+    diagnostics.statusCode = details.statusCode;
+  }
+  if (typeof details.code === 'string' && /^[A-Za-z0-9_]{1,64}$/.test(details.code)) {
+    diagnostics.errorCode = details.code;
+  }
+  return diagnostics;
 }
 
 function escapeHtml(value: string): string {

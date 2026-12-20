@@ -234,7 +234,7 @@ http GET :3000/api/websites/<website-id>/reports/<report-id>/pdf `
 	--download --output tmtr20-report.pdf
 ```
 
-Email the report after configuring SMTP:
+Email the report after configuring Resend:
 
 ```powershell
 http POST :3000/api/websites/<website-id>/reports/<report-id>/email `
@@ -249,21 +249,17 @@ http POST :3000/api/websites/<website-id>/reports/<report-id>/email `
 	recipientEmail="client@example.com"
 ```
 
-Successful delivery changes the report status to `SENT`; failed delivery changes it to `FAILED`. The sender is always configured by `REPORT_EMAIL_FROM`.
+Successful delivery changes the report status to `SENT`; failed delivery changes it to `FAILED`. The sender is always configured by `RESEND_FROM_EMAIL`.
 
 Required email environment variables:
 
 ```env
-SMTP_HOST=smtp.example.com
-SMTP_PORT=587
-SMTP_SECURE=false
-SMTP_USER=your-smtp-user
-SMTP_PASSWORD=your-smtp-password
-REPORT_EMAIL_FROM=reports@example.com
+RESEND_API_KEY=your-resend-api-key
+RESEND_FROM_EMAIL=reports@your-verified-domain.example
 FRONTEND_BASE_URL=https://your-frontend.example.com
 ```
 
-`FRONTEND_BASE_URL` is used to build the `/reset-password` link and must use HTTPS in production. Password recovery requires the SMTP settings above and this frontend URL. SMTP STARTTLS is required when `SMTP_SECURE=false`; delivery fails rather than falling back to plaintext.
+Configure `RESEND_API_KEY` with a Resend API key and `RESEND_FROM_EMAIL` with a sender address authorized for your verified Resend domain. Both monthly reports and password recovery use these settings. `FRONTEND_BASE_URL` is used to build the `/reset-password` link and must use HTTPS in production. Email delivery fails safely when Resend is not configured or rejects a request.
 
 ## Monthly Scheduler
 
@@ -302,12 +298,15 @@ This repository includes `render.yaml` for a Blueprint deployment and `Dockerfil
 	 - `TRACKING_SCRIPT_URL`: `https://<your-render-service>.onrender.com/tracker.js`.
 	 - `TRACKING_API_URL`: `https://<your-render-service>.onrender.com/api/track`.
 	 - `FRONTEND_BASE_URL`: the public frontend origin used in password-reset links.
-	 - SMTP variables for password recovery and report email.
+	 - `RESEND_API_KEY`: a Resend API key (keep this secret).
+	 - `RESEND_FROM_EMAIL`: a sender address on a verified Resend domain.
 5. In MongoDB Atlas, add Render's outbound access as allowed network access. For an initial deployment, `0.0.0.0/0` works technically but should be restricted when your hosting network policy allows it.
 6. Confirm the deployment health check at `https://<your-render-service>.onrender.com/health`.
 7. Confirm the tracker file at `https://<your-render-service>.onrender.com/tracker.js`.
 
-Do not commit `.env`, database credentials, SMTP credentials, or JWT secrets. Use `.env.example` as the local template and Render's environment settings for production secrets.
+Verify your sending domain in the Resend dashboard and configure its required DNS records before sending production email. Add the Resend API key and sender address to Render's environment settings; do not put the API key in `render.yaml`.
+
+Do not commit `.env`, database credentials, Resend API keys, or JWT secrets. Use `.env.example` as the local template and Render's environment settings for production secrets.
 
 ### Render free-tier note
 

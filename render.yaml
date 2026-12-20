@@ -27,17 +27,9 @@ services:
         generateValue: true
       - key: REPORT_STORAGE_PATH
         value: storage/reports
-      - key: SMTP_HOST
+      - key: RESEND_API_KEY
         sync: false
-      - key: SMTP_PORT
-        value: 587
-      - key: SMTP_SECURE
-        value: 'false'
-      - key: SMTP_USER
-        sync: false
-      - key: SMTP_PASSWORD
-        sync: false
-      - key: REPORT_EMAIL_FROM
+      - key: RESEND_FROM_EMAIL
         sync: false
       - key: FRONTEND_BASE_URL
         sync: false
