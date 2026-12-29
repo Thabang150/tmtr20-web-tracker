@@ -37,6 +37,12 @@ const envSchema = z.object({
     z.string().url().optional(),
   ),
   INSTAGRAM_API_VERSION: optionalString,
+  YOUTUBE_CLIENT_ID: optionalString,
+  YOUTUBE_CLIENT_SECRET: optionalString,
+  YOUTUBE_OAUTH_CALLBACK_URL: z.preprocess(
+    (value) => (value === '' ? undefined : value),
+    z.string().url().optional(),
+  ),
   SOCIAL_TOKEN_ENCRYPTION_KEY: optionalString,
 }).superRefine((configuration, context) => {
   const storageValues = [
@@ -65,10 +71,22 @@ const envSchema = z.object({
       path: ['INSTAGRAM_APP_ID'],
     });
   }
-  if (instagramValues.every(Boolean) && !configuration.SOCIAL_TOKEN_ENCRYPTION_KEY) {
+  const youtubeValues = [
+    configuration.YOUTUBE_CLIENT_ID,
+    configuration.YOUTUBE_CLIENT_SECRET,
+    configuration.YOUTUBE_OAUTH_CALLBACK_URL,
+  ];
+  if (youtubeValues.some(Boolean) && youtubeValues.some((value) => !value)) {
     context.addIssue({
       code: z.ZodIssueCode.custom,
-      message: 'SOCIAL_TOKEN_ENCRYPTION_KEY is required when Instagram OAuth is configured',
+      message: 'YouTube client ID, client secret and callback URL must be configured together',
+      path: ['YOUTUBE_CLIENT_ID'],
+    });
+  }
+  if ((instagramValues.every(Boolean) || youtubeValues.every(Boolean)) && !configuration.SOCIAL_TOKEN_ENCRYPTION_KEY) {
+    context.addIssue({
+      code: z.ZodIssueCode.custom,
+      message: 'SOCIAL_TOKEN_ENCRYPTION_KEY is required when a social integration is configured',
       path: ['SOCIAL_TOKEN_ENCRYPTION_KEY'],
     });
   }
@@ -81,6 +99,17 @@ const envSchema = z.object({
       code: z.ZodIssueCode.custom,
       message: 'INSTAGRAM_OAUTH_CALLBACK_URL must use HTTPS in production',
       path: ['INSTAGRAM_OAUTH_CALLBACK_URL'],
+    });
+  }
+  if (
+    configuration.NODE_ENV === 'production' &&
+    configuration.YOUTUBE_OAUTH_CALLBACK_URL &&
+    new URL(configuration.YOUTUBE_OAUTH_CALLBACK_URL).protocol !== 'https:'
+  ) {
+    context.addIssue({
+      code: z.ZodIssueCode.custom,
+      message: 'YOUTUBE_OAUTH_CALLBACK_URL must use HTTPS in production',
+      path: ['YOUTUBE_OAUTH_CALLBACK_URL'],
     });
   }
 });

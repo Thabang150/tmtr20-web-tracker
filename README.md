@@ -391,6 +391,30 @@ In the Meta Developer App:
 
 Do not add publishing, messaging, advertising or comment-management permissions for this integration.
 
+## YouTube integration configuration
+
+YouTube uses Google OAuth with read-only channel and Analytics access. Add the following values to the backend environment, and store the client secret only in Render's secret settings:
+
+```env
+YOUTUBE_CLIENT_ID=
+YOUTUBE_CLIENT_SECRET=
+YOUTUBE_OAUTH_CALLBACK_URL=https://tmtr20-web-tracker.onrender.com/api/social/oauth/youtube/callback
+SOCIAL_TOKEN_ENCRYPTION_KEY=
+FRONTEND_BASE_URL=https://app.example.com
+```
+
+`SOCIAL_TOKEN_ENCRYPTION_KEY` is shared by all social integrations and must encode exactly 32 bytes as 64 hexadecimal characters or base64. The callback URL must exactly match the authorized redirect URI in Google Cloud Console; production callback URLs must use HTTPS.
+
+In Google Cloud Console:
+
+1. Create an OAuth client with application type **Web application** and register the exact callback URL above.
+2. Enable the **YouTube Data API v3** and **YouTube Analytics API** for the project.
+3. Configure the OAuth consent screen and add the required test users while the app is in testing.
+4. Keep the requested scopes limited to `https://www.googleapis.com/auth/youtube.readonly` and `https://www.googleapis.com/auth/yt-analytics.readonly`.
+5. Complete Google OAuth verification as required before serving external users. Testing-mode refresh tokens may expire, and unverified-app user limits can block broader use.
+
+The integration identifies a channel through the authenticated account. For safety, an account returning multiple accessible channels is not connected because this v1 flow does not provide channel selection. Public channel statistics are retrieved separately from private channel Analytics. Analytics uses a recent complete daily range and omits metrics not returned by YouTube; API reporting delays and channel eligibility can affect availability.
+
 For local testing, use `http://localhost:3000/tracker.js` and a real active tracking ID. The external page must be opened from a web server rather than relying on `file://` when testing browser requests.
 
 The tracker automatically sends `session_start` and `page_view`, reuses anonymous visitor/session IDs, detects SPA navigation, and records WhatsApp, phone, email, form, and CTA events. It does not collect form values or passwords. Add `?tmtr20_debug=true` to a test page URL for non-sensitive console diagnostics.

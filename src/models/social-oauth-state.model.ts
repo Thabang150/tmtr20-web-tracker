@@ -1,10 +1,11 @@
 import { Model, Schema, Types, model } from 'mongoose';
+import type { SocialPlatform } from '../services/social-integration.types.js';
 
 export interface SocialOAuthState {
   stateHash: string;
   workspaceId: Types.ObjectId;
   userId: Types.ObjectId;
-  platform: 'instagram';
+  platform: SocialPlatform;
   expiresAt: Date;
   consumedAt?: Date;
   createdAt: Date;
@@ -15,7 +16,7 @@ const socialOAuthStateSchema = new Schema<SocialOAuthState, Model<SocialOAuthSta
     stateHash: { type: String, required: true, unique: true, select: false },
     workspaceId: { type: Schema.Types.ObjectId, ref: 'BusinessWorkspace', required: true },
     userId: { type: Schema.Types.ObjectId, ref: 'User', required: true },
-    platform: { type: String, enum: ['instagram'], required: true },
+    platform: { type: String, enum: ['instagram', 'youtube'], required: true },
     expiresAt: { type: Date, required: true },
     consumedAt: { type: Date },
   },

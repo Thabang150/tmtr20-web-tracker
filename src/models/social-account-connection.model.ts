@@ -1,7 +1,7 @@
 import { Model, Schema, Types, model } from 'mongoose';
+import type { SocialPlatform } from '../services/social-integration.types.js';
 
-export const SOCIAL_PLATFORMS = ['instagram'] as const;
-export type SocialPlatform = (typeof SOCIAL_PLATFORMS)[number];
+export const SOCIAL_PLATFORMS: SocialPlatform[] = ['instagram', 'youtube'];
 export const SOCIAL_CONNECTION_STATUSES = ['CONNECTED', 'REAUTH_REQUIRED', 'DISCONNECTED', 'ERROR'] as const;
 export type SocialConnectionStatus = (typeof SOCIAL_CONNECTION_STATUSES)[number];
 

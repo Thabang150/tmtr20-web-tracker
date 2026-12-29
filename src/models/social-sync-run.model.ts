@@ -1,9 +1,10 @@
 import { Model, Schema, Types, model } from 'mongoose';
+import type { SocialPlatform } from '../services/social-integration.types.js';
 
 export interface SocialSyncRun {
   workspaceId: Types.ObjectId;
   connectionId: Types.ObjectId;
-  platform: 'instagram';
+  platform: SocialPlatform;
   status: 'RUNNING' | 'COMPLETED' | 'FAILED';
   startedAt: Date;
   completedAt?: Date;
@@ -16,7 +17,7 @@ const socialSyncRunSchema = new Schema<SocialSyncRun, Model<SocialSyncRun>>(
   {
     workspaceId: { type: Schema.Types.ObjectId, ref: 'BusinessWorkspace', required: true, index: true },
     connectionId: { type: Schema.Types.ObjectId, ref: 'SocialAccountConnection', required: true, index: true },
-    platform: { type: String, enum: ['instagram'], required: true },
+    platform: { type: String, enum: ['instagram', 'youtube'], required: true },
     status: { type: String, enum: ['RUNNING', 'COMPLETED', 'FAILED'], required: true },
     startedAt: { type: Date, required: true },
     completedAt: { type: Date },

@@ -46,6 +46,12 @@ services:
         sync: false
       - key: INSTAGRAM_API_VERSION
         value: v27.0
+      - key: YOUTUBE_CLIENT_ID
+        sync: false
+      - key: YOUTUBE_CLIENT_SECRET
+        sync: false
+      - key: YOUTUBE_OAUTH_CALLBACK_URL
+        value: https://tmtr20-web-tracker.onrender.com/api/social/oauth/youtube/callback
       - key: SOCIAL_TOKEN_ENCRYPTION_KEY
         sync: false
       - key: RESEND_API_KEY
