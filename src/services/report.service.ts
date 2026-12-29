@@ -5,11 +5,13 @@ import { MonthlyReportModel, type MonthlyReportDocument } from '../models/monthl
 import { WebsiteAuditModel } from '../models/website-audit.model.js';
 import { WebsiteModel } from '../models/website.model.js';
 import { UserModel } from '../models/user.model.js';
+import { WorkspaceMembershipModel } from '../models/workspace-membership.model.js';
 import * as analyticsService from './analytics.service.js';
 import { sendMonthlyReport } from './email.service.js';
 import { generateReportPdf } from './pdf.service.js';
 import type { MonthlyReportPeriodInput } from '../validators/report.validators.js';
 import type { ReportEmailInput } from '../validators/report-email.validators.js';
+import { canUserAccessWebsite } from '../utils/workspace-access.js';
 
 interface ReportPeriod {
   start: Date;
@@ -67,8 +69,17 @@ export async function getLatestReport(ownerId: string, websiteId: string) {
 
 async function assertWebsiteAccess(ownerId: string, websiteId: string): Promise<Types.ObjectId> {
   if (!Types.ObjectId.isValid(websiteId)) throw new AppError(404, 'WEBSITE_NOT_FOUND', 'Website not found');
-  const website = await WebsiteModel.exists({ _id: websiteId, ownerId });
+  const website = await WebsiteModel.findById(websiteId).select('_id ownerId workspaceId').lean();
   if (!website) throw new AppError(404, 'WEBSITE_NOT_FOUND', 'Website not found');
+  const membership = website.workspaceId
+    ? await WorkspaceMembershipModel.findOne({
+      workspaceId: website.workspaceId,
+      userId: new Types.ObjectId(ownerId),
+    }).select('role status').lean()
+    : null;
+  if (!canUserAccessWebsite(website.ownerId.toString(), ownerId, membership)) {
+    throw new AppError(404, 'WEBSITE_NOT_FOUND', 'Website not found');
+  }
   return new Types.ObjectId(websiteId);
 }
 

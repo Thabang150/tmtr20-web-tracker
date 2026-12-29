@@ -3,8 +3,18 @@ import { AppError } from '../middleware/error-handler.js';
 import { WebsiteModel, type WebsiteDocument } from '../models/website.model.js';
 import type { CreateWebsiteInput, UpdateWebsiteInput } from '../validators/website.validators.js';
 import { generateTrackingId, normalizeWebsiteUrl } from '../utils/website.utils.js';
+import { assertWorkspaceAccess, createWorkspace, ensureLegacyWorkspaces } from './workspace.service.js';
+import { WorkspaceMembershipModel } from '../models/workspace-membership.model.js';
+import { assertWebsiteAccess } from './analytics.service.js';
 
 export async function createWebsite(ownerId: string, input: CreateWebsiteInput): Promise<WebsiteDocument> {
+  let workspaceId: Types.ObjectId;
+  if (input.workspaceId) {
+    workspaceId = await assertWorkspaceAccess(ownerId, input.workspaceId);
+  } else {
+    const workspace = await createWorkspace(ownerId, { name: input.name });
+    workspaceId = new Types.ObjectId(workspace.id);
+  }
   const normalized = normalizeWebsiteUrl(input.url);
   let trackingId = generateTrackingId();
 
@@ -14,6 +24,7 @@ export async function createWebsite(ownerId: string, input: CreateWebsiteInput):
 
   return WebsiteModel.create({
     ownerId: new Types.ObjectId(ownerId),
+    workspaceId,
     name: input.name,
     ...normalized,
     trackingId,
@@ -25,12 +36,25 @@ export async function createWebsite(ownerId: string, input: CreateWebsiteInput):
 }
 
 export async function listWebsites(ownerId: string): Promise<WebsiteDocument[]> {
-  return WebsiteModel.find({ ownerId }).sort({ createdAt: -1 });
+  await ensureLegacyWorkspaces(ownerId);
+  const memberships = await WorkspaceMembershipModel.find({
+    userId: new Types.ObjectId(ownerId),
+    status: 'ACTIVE',
+  }).select('workspaceId').lean();
+  const workspaceIds = memberships.map((membership) => membership.workspaceId);
+  return WebsiteModel.find({
+    $or: [
+      { ownerId: new Types.ObjectId(ownerId) },
+      { workspaceId: { $in: workspaceIds } },
+    ],
+    status: { $ne: 'ARCHIVED' },
+  }).sort({ createdAt: -1 });
 }
 
 export async function getWebsite(ownerId: string, websiteId: string): Promise<WebsiteDocument> {
   assertObjectId(websiteId);
-  const website = await WebsiteModel.findOne({ _id: websiteId, ownerId });
+  const ownedWebsiteId = await assertWebsiteAccess(ownerId, websiteId);
+  const website = await WebsiteModel.findById(ownedWebsiteId);
   if (!website) {
     throw new AppError(404, 'WEBSITE_NOT_FOUND', 'Website not found');
   }
@@ -52,8 +76,9 @@ export async function updateWebsite(
     updates.domain = normalized.domain;
   }
 
+  const ownedWebsiteId = await assertWebsiteAccess(ownerId, websiteId);
   const website = await WebsiteModel.findOneAndUpdate(
-    { _id: websiteId, ownerId },
+    { _id: ownedWebsiteId, ownerId },
     { $set: updates },
     { new: true, runValidators: true },
   );
@@ -67,8 +92,9 @@ export async function updateWebsite(
 
 export async function archiveWebsite(ownerId: string, websiteId: string): Promise<void> {
   assertObjectId(websiteId);
+  const ownedWebsiteId = await assertWebsiteAccess(ownerId, websiteId);
   const result = await WebsiteModel.updateOne(
-    { _id: websiteId, ownerId },
+    { _id: ownedWebsiteId, ownerId },
     { $set: { status: 'ARCHIVED' } },
   );
 

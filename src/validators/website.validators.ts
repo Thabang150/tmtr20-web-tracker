@@ -12,6 +12,7 @@ export const createWebsiteSchema = z.object({
   name: z.string().trim().min(2).max(150),
   url: websiteUrl,
   timezone: z.string().trim().min(1).max(100).default('UTC'),
+  workspaceId: z.string().trim().min(1).max(24).optional(),
 });
 
 export const updateWebsiteSchema = z.object({

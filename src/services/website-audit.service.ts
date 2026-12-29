@@ -4,6 +4,7 @@ import { Types } from 'mongoose';
 import { AppError } from '../middleware/error-handler.js';
 import { WebsiteAuditModel } from '../models/website-audit.model.js';
 import { WebsiteModel } from '../models/website.model.js';
+import { assertWebsiteAccess } from './analytics.service.js';
 
 const REQUEST_TIMEOUT_MS = 15_000;
 const MAX_HTML_BYTES = 2 * 1024 * 1024;
@@ -119,7 +120,8 @@ export async function getLatestAudit(ownerId: string, websiteId: string) {
 
 async function getOwnedWebsite(ownerId: string, websiteId: string) {
   if (!Types.ObjectId.isValid(websiteId)) throw new AppError(404, 'WEBSITE_NOT_FOUND', 'Website not found');
-  const website = await WebsiteModel.findOne({ _id: websiteId, ownerId });
+  const ownedWebsiteId = await assertWebsiteAccess(ownerId, websiteId);
+  const website = await WebsiteModel.findById(ownedWebsiteId);
   if (!website) throw new AppError(404, 'WEBSITE_NOT_FOUND', 'Website not found');
   return website;
 }

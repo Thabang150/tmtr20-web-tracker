@@ -1,6 +1,7 @@
 import { AppError } from '../middleware/error-handler.js';
 import { WebsiteModel } from '../models/website.model.js';
 import type { FunnelInput } from '../validators/funnel.validators.js';
+import { assertWebsiteAccess } from './analytics.service.js';
 
 export async function listFunnels(ownerId: string, websiteId: string) {
   const website = await getWebsite(ownerId, websiteId);
@@ -49,7 +50,8 @@ export async function getFunnel(ownerId: string, websiteId: string, key: string)
 }
 
 async function getWebsite(ownerId: string, websiteId: string) {
-  const website = await WebsiteModel.findOne({ _id: websiteId, ownerId });
+  const ownedWebsiteId = await assertWebsiteAccess(ownerId, websiteId);
+  const website = await WebsiteModel.findById(ownedWebsiteId);
   if (!website) throw new AppError(404, 'WEBSITE_NOT_FOUND', 'Website not found');
   return website;
 }

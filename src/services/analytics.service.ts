@@ -6,6 +6,8 @@ import { AppError } from '../middleware/error-handler.js';
 import { CONVERSION_EVENT_NAMES, type EventName } from '../models/event.model.js';
 import type { Funnel, FunnelStep, Website } from '../models/website.model.js';
 import { canonicalizeWebsitePageUrl } from '../utils/website-page-url.js';
+import { WorkspaceMembershipModel } from '../models/workspace-membership.model.js';
+import { canUserAccessWebsite } from '../utils/workspace-access.js';
 
 const CONVERSION_EVENTS = CONVERSION_EVENT_NAMES;
 
@@ -25,11 +27,19 @@ export async function assertWebsiteAccess(ownerId: string, websiteId: string): P
     throw new AppError(404, 'WEBSITE_NOT_FOUND', 'Website not found');
   }
 
-  const website = await WebsiteModel.exists({ _id: websiteId, ownerId });
+  const website = await WebsiteModel.findById(websiteId).select('_id ownerId workspaceId').lean();
   if (!website) {
     throw new AppError(404, 'WEBSITE_NOT_FOUND', 'Website not found');
   }
-
+  const membership = website.workspaceId
+    ? await WorkspaceMembershipModel.findOne({
+      workspaceId: website.workspaceId,
+      userId: new Types.ObjectId(ownerId),
+    }).select('role status').lean()
+    : null;
+  if (!canUserAccessWebsite(website.ownerId.toString(), ownerId, membership)) {
+    throw new AppError(404, 'WEBSITE_NOT_FOUND', 'Website not found');
+  }
   return new Types.ObjectId(websiteId);
 }
 
