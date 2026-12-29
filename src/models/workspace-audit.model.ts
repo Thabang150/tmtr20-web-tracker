@@ -5,8 +5,14 @@ export type WorkspaceAuditAction =
   | 'INVITATION_CREATED'
   | 'INVITATION_ACCEPTED'
   | 'INVITATION_REVOKED'
+  | 'INVITATION_REISSUE'
+  | 'INVITATION_DELIVERY_FAILED'
   | 'MEMBERSHIP_ROLE_CHANGED'
-  | 'MEMBERSHIP_REMOVED';
+  | 'MEMBERSHIP_REMOVED'
+  | 'SOCIAL_CONNECTION_CONNECTED'
+  | 'SOCIAL_CONNECTION_FAILED'
+  | 'SOCIAL_DISCONNECTED'
+  | 'SOCIAL_SYNC_FAILED';
 
 export interface WorkspaceAudit {
   workspaceId: Types.ObjectId;
@@ -31,8 +37,14 @@ const workspaceAuditSchema = new Schema<WorkspaceAudit, Model<WorkspaceAudit>>(
         'INVITATION_CREATED',
         'INVITATION_ACCEPTED',
         'INVITATION_REVOKED',
+        'INVITATION_REISSUE',
+        'INVITATION_DELIVERY_FAILED',
         'MEMBERSHIP_ROLE_CHANGED',
         'MEMBERSHIP_REMOVED',
+        'SOCIAL_CONNECTION_CONNECTED',
+        'SOCIAL_CONNECTION_FAILED',
+        'SOCIAL_DISCONNECTED',
+        'SOCIAL_SYNC_FAILED',
       ],
       required: true,
     },

@@ -14,6 +14,13 @@ export interface WorkspaceInvitation {
   acceptedAt?: Date;
   revokedAt?: Date;
   acceptedUserId?: Types.ObjectId;
+  acceptanceClaimId?: string;
+  acceptanceClaimExpiresAt?: Date;
+  acceptanceStartedAt?: Date;
+  acceptanceCompletedAt?: Date;
+  lastDeliveryStatus?: 'DELIVERED' | 'FAILED';
+  lastDeliveryAttemptAt?: Date;
+  lastDeliveryErrorCode?: string;
   createdAt: Date;
   updatedAt: Date;
 }
@@ -30,11 +37,19 @@ const workspaceInvitationSchema = new Schema<WorkspaceInvitation, Model<Workspac
     acceptedAt: { type: Date },
     revokedAt: { type: Date },
     acceptedUserId: { type: Schema.Types.ObjectId, ref: 'User' },
+    acceptanceClaimId: { type: String, trim: true, maxlength: 64, select: false },
+    acceptanceClaimExpiresAt: { type: Date, select: false },
+    acceptanceStartedAt: { type: Date, select: false },
+    acceptanceCompletedAt: { type: Date, select: false },
+    lastDeliveryStatus: { type: String, enum: ['DELIVERED', 'FAILED'] },
+    lastDeliveryAttemptAt: { type: Date },
+    lastDeliveryErrorCode: { type: String, trim: true, maxlength: 100 },
   },
   { timestamps: true },
 );
 
 workspaceInvitationSchema.index({ workspaceId: 1, email: 1, status: 1 });
+workspaceInvitationSchema.index({ acceptanceClaimExpiresAt: 1 }, { sparse: true });
 workspaceInvitationSchema.index(
   { workspaceId: 1, email: 1 },
   { unique: true, partialFilterExpression: { status: 'PENDING' } },

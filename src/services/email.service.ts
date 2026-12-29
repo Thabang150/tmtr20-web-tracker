@@ -129,7 +129,7 @@ export async function sendWorkspaceInvitationEmail(
   }
 
   const invitationUrl = new URL('/workspace-invitations/accept', frontendUrl);
-  invitationUrl.searchParams.set('token', token);
+  invitationUrl.hash = `token=${encodeURIComponent(token)}`;
   const encodedUrl = escapeHtml(invitationUrl.toString());
   return sendWithResend({
     from: getConfiguredFromAddress(),

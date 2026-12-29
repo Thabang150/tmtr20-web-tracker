@@ -30,6 +30,14 @@ const envSchema = z.object({
   SCREENSHOT_S3_ACCESS_KEY_ID: optionalString,
   SCREENSHOT_S3_SECRET_ACCESS_KEY: optionalString,
   SCREENSHOT_S3_FORCE_PATH_STYLE: z.enum(['true', 'false']).default('false').transform((value) => value === 'true'),
+  INSTAGRAM_APP_ID: optionalString,
+  INSTAGRAM_APP_SECRET: optionalString,
+  INSTAGRAM_OAUTH_CALLBACK_URL: z.preprocess(
+    (value) => (value === '' ? undefined : value),
+    z.string().url().optional(),
+  ),
+  INSTAGRAM_API_VERSION: optionalString,
+  SOCIAL_TOKEN_ENCRYPTION_KEY: optionalString,
 }).superRefine((configuration, context) => {
   const storageValues = [
     configuration.SCREENSHOT_S3_BUCKET,
@@ -43,6 +51,25 @@ const envSchema = z.object({
       code: z.ZodIssueCode.custom,
       message: 'Screenshot S3 bucket, region, access key and secret must be configured together',
       path: ['SCREENSHOT_S3_BUCKET'],
+    });
+  }
+  const instagramValues = [
+    configuration.INSTAGRAM_APP_ID,
+    configuration.INSTAGRAM_APP_SECRET,
+    configuration.INSTAGRAM_OAUTH_CALLBACK_URL,
+  ];
+  if (instagramValues.some(Boolean) && instagramValues.some((value) => !value)) {
+    context.addIssue({
+      code: z.ZodIssueCode.custom,
+      message: 'Instagram app ID, app secret and callback URL must be configured together',
+      path: ['INSTAGRAM_APP_ID'],
+    });
+  }
+  if (instagramValues.every(Boolean) && !configuration.SOCIAL_TOKEN_ENCRYPTION_KEY) {
+    context.addIssue({
+      code: z.ZodIssueCode.custom,
+      message: 'SOCIAL_TOKEN_ENCRYPTION_KEY is required when Instagram OAuth is configured',
+      path: ['SOCIAL_TOKEN_ENCRYPTION_KEY'],
     });
   }
 });

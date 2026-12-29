@@ -1,0 +1,107 @@
+import type { RequestHandler } from 'express';
+import { AppError } from '../middleware/error-handler.js';
+import { env } from '../config/env.js';
+import * as socialService from '../services/social-integration.service.js';
+
+export const listConnections: RequestHandler = async (request, response, next) => {
+  try {
+    const data = await socialService.listWorkspaceSocialConnections(requireUserId(request), getWorkspaceId(request));
+    response.json({ success: true, data, message: 'Social connections retrieved successfully' });
+  } catch (error) {
+    next(error);
+  }
+};
+
+export const initiateInstagram: RequestHandler = async (request, response, next) => {
+  try {
+    const data = await socialService.initiateInstagramConnection(requireUserId(request), getWorkspaceId(request));
+    response.json({ success: true, data, message: 'Instagram authorization prepared' });
+  } catch (error) {
+    next(error);
+  }
+};
+
+export const instagramCallback: RequestHandler = async (request, response, next) => {
+  try {
+    const state = typeof request.query.state === 'string' ? request.query.state : '';
+    if (!state) throw new AppError(400, 'INVALID_OAUTH_STATE', 'OAuth state is missing');
+    const code = typeof request.query.code === 'string' ? request.query.code : undefined;
+    const providerError = typeof request.query.error === 'string' ? request.query.error : undefined;
+    await socialService.handleInstagramCallback(state, code, providerError);
+    redirectToFrontend(response, 'instagram=connected');
+  } catch (error) {
+    const code = error instanceof AppError ? error.code : 'INSTAGRAM_CONNECTION_FAILED';
+    redirectToFrontend(response, `instagram=error&reason=${encodeURIComponent(code)}`);
+  }
+};
+
+export const syncConnection: RequestHandler = async (request, response, next) => {
+  try {
+    const data = await socialService.syncInstagramConnection(
+      requireUserId(request),
+      getWorkspaceId(request),
+      getConnectionId(request),
+    );
+    response.json({ success: true, data, message: 'Social sync started' });
+  } catch (error) {
+    next(error);
+  }
+};
+
+export const connectionMetrics: RequestHandler = async (request, response, next) => {
+  try {
+    const data = await socialService.getWorkspaceSocialMetrics(
+      requireUserId(request),
+      getWorkspaceId(request),
+      getConnectionId(request),
+    );
+    response.json({ success: true, data, message: 'Social metrics retrieved successfully' });
+  } catch (error) {
+    next(error);
+  }
+};
+
+export const disconnectConnection: RequestHandler = async (request, response, next) => {
+  try {
+    await socialService.disconnectInstagramConnection(
+      requireUserId(request),
+      getWorkspaceId(request),
+      getConnectionId(request),
+    );
+    response.json({ success: true, data: null, message: 'Social connection disconnected' });
+  } catch (error) {
+    next(error);
+  }
+};
+
+function requireUserId(request: Parameters<RequestHandler>[0]): string {
+  if (!request.user) throw new AppError(401, 'UNAUTHENTICATED', 'Authentication is required');
+  return request.user.id;
+}
+
+function getWorkspaceId(request: Parameters<RequestHandler>[0]): string {
+  if (typeof request.params.id !== 'string') throw new AppError(404, 'WORKSPACE_NOT_FOUND', 'Workspace not found');
+  return request.params.id;
+}
+
+function getConnectionId(request: Parameters<RequestHandler>[0]): string {
+  if (typeof request.params.connectionId !== 'string') {
+    throw new AppError(404, 'SOCIAL_CONNECTION_NOT_FOUND', 'Social connection not found');
+  }
+  return request.params.connectionId;
+}
+
+function redirectToFrontend(response: Parameters<RequestHandler>[1], query: string): void {
+  if (!env.FRONTEND_BASE_URL) {
+    response.status(200).json({ success: false, message: 'Instagram authorization completed, but frontend URL is not configured' });
+    return;
+  }
+  try {
+    const url = new URL('/websites', env.FRONTEND_BASE_URL);
+    const params = new URLSearchParams(query);
+    for (const [key, value] of params) url.searchParams.set(key, value);
+    response.redirect(url.toString());
+  } catch {
+    response.status(200).json({ success: false, message: 'Instagram authorization callback redirect is not configured safely' });
+  }
+}

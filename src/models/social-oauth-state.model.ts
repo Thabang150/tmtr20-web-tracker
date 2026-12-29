@@ -1,0 +1,27 @@
+import { Model, Schema, Types, model } from 'mongoose';
+
+export interface SocialOAuthState {
+  stateHash: string;
+  workspaceId: Types.ObjectId;
+  userId: Types.ObjectId;
+  platform: 'instagram';
+  expiresAt: Date;
+  consumedAt?: Date;
+  createdAt: Date;
+}
+
+const socialOAuthStateSchema = new Schema<SocialOAuthState, Model<SocialOAuthState>>(
+  {
+    stateHash: { type: String, required: true, unique: true, select: false },
+    workspaceId: { type: Schema.Types.ObjectId, ref: 'BusinessWorkspace', required: true },
+    userId: { type: Schema.Types.ObjectId, ref: 'User', required: true },
+    platform: { type: String, enum: ['instagram'], required: true },
+    expiresAt: { type: Date, required: true },
+    consumedAt: { type: Date },
+  },
+  { timestamps: { createdAt: true, updatedAt: false } },
+);
+
+socialOAuthStateSchema.index({ expiresAt: 1 }, { expireAfterSeconds: 0 });
+
+export const SocialOAuthStateModel = model<SocialOAuthState>('SocialOAuthState', socialOAuthStateSchema);

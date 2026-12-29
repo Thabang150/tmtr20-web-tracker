@@ -13,6 +13,7 @@ workspaceRouter.patch('/:id', workspaceController.update);
 workspaceRouter.get('/:id/members', workspaceController.listMembers);
 workspaceRouter.post('/:id/members/invitations', workspaceController.inviteMember);
 workspaceRouter.delete('/:id/members/invitations/:invitationId', workspaceController.revokeInvitation);
+workspaceRouter.post('/:id/members/invitations/:invitationId/reissue', workspaceController.reissueInvitation);
 workspaceRouter.patch('/:id/members/:memberId', workspaceController.changeMemberRole);
 workspaceRouter.delete('/:id/members/:memberId', workspaceController.removeMember);
-workspaceRouter.post('/invitations/:token/accept', workspaceController.acceptInvitation);
+workspaceRouter.post('/invitations/accept', workspaceController.acceptInvitation);

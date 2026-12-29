@@ -107,6 +107,19 @@ export const revokeInvitation: RequestHandler = async (request, response, next) 
   }
 };
 
+export const reissueInvitation: RequestHandler = async (request, response, next) => {
+  try {
+    const result = await workspaceService.reissueWorkspaceInvitation(
+      requireUserId(request),
+      getWorkspaceId(request),
+      getInvitationId(request),
+    );
+    response.json({ success: true, data: result, message: 'Invitation reissued successfully' });
+  } catch (error) {
+    next(error);
+  }
+};
+
 export const changeMemberRole: RequestHandler = async (request, response, next) => {
   try {
     const input = changeWorkspaceMemberRoleSchema.safeParse(request.body);
@@ -138,7 +151,7 @@ export const removeMember: RequestHandler = async (request, response, next) => {
 
 export const acceptInvitation: RequestHandler = async (request, response, next) => {
   try {
-    const token = typeof request.params.token === 'string' ? request.params.token : '';
+    const token = typeof request.body?.token === 'string' ? request.body.token : '';
     if (!/^[A-Za-z0-9_-]{43}$/.test(token)) {
       throw new AppError(400, 'VALIDATION_ERROR', 'Invitation token is invalid');
     }

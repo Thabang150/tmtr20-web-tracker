@@ -365,6 +365,32 @@ The served script uses the backend's `TRACKING_API_URL` configuration automatica
 
 The same snippet works in plain HTML, WordPress/custom HTML headers, React's public HTML template, and Next.js `app/layout.tsx` or `pages/_document.tsx`. Replace only the `src` URL and `data-site-id`; do not put JWTs, MongoDB credentials, or other backend secrets in the snippet.
 
+## Instagram integration configuration
+
+Instagram API with Instagram Login supports professional Instagram Business and Creator accounts. Configure the following secrets only in backend environment settings:
+
+```env
+INSTAGRAM_APP_ID=
+INSTAGRAM_APP_SECRET=
+INSTAGRAM_OAUTH_CALLBACK_URL=https://<your-backend>.onrender.com/api/social/oauth/instagram/callback
+INSTAGRAM_API_VERSION=v22.0
+SOCIAL_TOKEN_ENCRYPTION_KEY=
+FRONTEND_BASE_URL=https://app.example.com
+```
+
+`SOCIAL_TOKEN_ENCRYPTION_KEY` must encode exactly 32 bytes as 64 hexadecimal characters or base64.
+
+In the Meta Developer App:
+
+1. Create or select an app and enable Instagram API with Instagram Login.
+2. Add `instagram_business_basic` and `instagram_business_manage_insights`.
+3. Register `INSTAGRAM_OAUTH_CALLBACK_URL` as an allowed OAuth redirect URL.
+4. Add the exact production callback URL to the app configuration.
+5. Use the Instagram login flow with professional accounts; personal accounts are not supported.
+6. Before production use for client-owned accounts, complete Meta app review and verify that advanced access is available for the required permissions.
+
+Do not add publishing, messaging, advertising or comment-management permissions for this integration.
+
 For local testing, use `http://localhost:3000/tracker.js` and a real active tracking ID. The external page must be opened from a web server rather than relying on `file://` when testing browser requests.
 
 The tracker automatically sends `session_start` and `page_view`, reuses anonymous visitor/session IDs, detects SPA navigation, and records WhatsApp, phone, email, form, and CTA events. It does not collect form values or passwords. Add `?tmtr20_debug=true` to a test page URL for non-sensitive console diagnostics.

@@ -17,6 +17,9 @@ import { resolveMigrationClaim } from '../utils/workspace-access.js';
 import { hashToken } from '../utils/token.utils.js';
 import { sendWorkspaceInvitationEmail } from './email.service.js';
 
+const WORKSPACE_INVITATION_EXPIRY_MS = 7 * 24 * 60 * 60 * 1000;
+const WORKSPACE_ACCEPTANCE_LEASE_MS = 2 * 60 * 1000;
+
 export async function listAccessibleWorkspaces(userId: string) {
   await ensureLegacyWorkspaces(userId);
   const memberships = await WorkspaceMembershipModel.find({
@@ -151,7 +154,7 @@ export async function inviteWorkspaceMember(
   if (activeInvitation) throw new AppError(409, 'INVITATION_ALREADY_PENDING', 'An active invitation already exists');
 
   const token = randomBytes(32).toString('base64url');
-  const expiresAt = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000);
+  const expiresAt = new Date(Date.now() + WORKSPACE_INVITATION_EXPIRY_MS);
   const invitation = await WorkspaceInvitationModel.create({
     workspaceId: workspaceObjectId,
     email: input.email,
@@ -160,6 +163,8 @@ export async function inviteWorkspaceMember(
     invitedBy: new Types.ObjectId(userId),
     status: 'PENDING',
     expiresAt,
+    lastDeliveryStatus: 'FAILED',
+    lastDeliveryAttemptAt: new Date(),
   });
   await WorkspaceAuditModel.create({
     workspaceId: workspaceObjectId,
@@ -177,8 +182,35 @@ export async function inviteWorkspaceMember(
       7,
     );
     emailDelivered = true;
+    await WorkspaceInvitationModel.updateOne(
+      { _id: invitation._id, status: 'PENDING' },
+      {
+        $set: {
+          lastDeliveryStatus: 'DELIVERED',
+          lastDeliveryAttemptAt: new Date(),
+        },
+        $unset: { lastDeliveryErrorCode: '' },
+      },
+    );
   } catch {
     emailDelivered = false;
+    await WorkspaceInvitationModel.updateOne(
+      { _id: invitation._id, status: 'PENDING' },
+      {
+        $set: {
+          lastDeliveryStatus: 'FAILED',
+          lastDeliveryAttemptAt: new Date(),
+          lastDeliveryErrorCode: 'EMAIL_DELIVERY_FAILED',
+        },
+      },
+    );
+    await WorkspaceAuditModel.create({
+      workspaceId: workspaceObjectId,
+      actorUserId: new Types.ObjectId(userId),
+      targetEmail: input.email,
+      action: 'INVITATION_DELIVERY_FAILED',
+      details: { invitationId: invitation._id.toString() },
+    });
   }
   return {
     id: invitation._id.toString(),
@@ -225,6 +257,95 @@ export async function revokeWorkspaceInvitation(
   return { id: invitation._id.toString(), status: invitation.status };
 }
 
+export async function reissueWorkspaceInvitation(
+  userId: string,
+  workspaceId: string,
+  invitationId: string,
+) {
+  const workspaceObjectId = await assertWorkspaceAccess(userId, workspaceId, ['OWNER', 'ADMIN']);
+  const invitation = await WorkspaceInvitationModel.findOne({
+    _id: invitationId,
+    workspaceId: workspaceObjectId,
+    status: 'PENDING',
+  }).select('+tokenHash');
+  if (!invitation) throw new AppError(404, 'INVITATION_NOT_FOUND', 'Invitation not found');
+  if (invitation.expiresAt.getTime() <= Date.now()) {
+    invitation.status = 'EXPIRED';
+    await invitation.save();
+    throw new AppError(410, 'INVITATION_EXPIRED', 'Invitation has expired');
+  }
+
+  const token = randomBytes(32).toString('base64url');
+  const expiresAt = new Date(Date.now() + WORKSPACE_INVITATION_EXPIRY_MS);
+  const reissued = await WorkspaceInvitationModel.findOneAndUpdate(
+    {
+      _id: invitation._id,
+      workspaceId: workspaceObjectId,
+      status: 'PENDING',
+      tokenHash: invitation.tokenHash,
+    },
+    {
+      $set: {
+        tokenHash: hashToken(token),
+        expiresAt,
+        lastDeliveryStatus: 'FAILED',
+        lastDeliveryAttemptAt: new Date(),
+      },
+      $unset: { acceptanceClaimId: '', acceptanceClaimExpiresAt: '', acceptanceStartedAt: '' },
+    },
+    { new: true },
+  );
+  if (!reissued) throw new AppError(409, 'INVITATION_CHANGED', 'Invitation changed before reissue');
+  if (reissued.acceptedAt || reissued.status !== 'PENDING') {
+    throw new AppError(409, 'INVITATION_ALREADY_USED', 'Invitation cannot be reissued');
+  }
+
+  let emailDelivered = false;
+  try {
+    await sendWorkspaceInvitationEmail(
+      reissued.email,
+      await workspaceNameForEmail(workspaceObjectId),
+      token,
+      7,
+    );
+    emailDelivered = true;
+  } catch {
+    emailDelivered = false;
+  }
+
+  const deliveryStatus = emailDelivered ? 'DELIVERED' : 'FAILED';
+  await WorkspaceInvitationModel.updateOne(
+    { _id: reissued._id, status: 'PENDING', tokenHash: reissued.tokenHash },
+    {
+      $set: {
+        lastDeliveryStatus: deliveryStatus,
+        lastDeliveryAttemptAt: new Date(),
+        ...(emailDelivered ? {} : { lastDeliveryErrorCode: 'EMAIL_DELIVERY_FAILED' }),
+      },
+      ...(emailDelivered ? { $unset: { lastDeliveryErrorCode: '' } } : {}),
+    },
+  );
+  await WorkspaceAuditModel.create({
+    workspaceId: workspaceObjectId,
+    actorUserId: new Types.ObjectId(userId),
+    targetEmail: reissued.email,
+    action: emailDelivered ? 'INVITATION_REISSUE' : 'INVITATION_DELIVERY_FAILED',
+    details: {
+      invitationId: reissued._id.toString(),
+      role: reissued.role,
+      emailDelivered,
+    },
+  });
+  return {
+    id: reissued._id.toString(),
+    email: reissued.email,
+    role: reissued.role,
+    status: reissued.status,
+    expiresAt: reissued.expiresAt,
+    emailDelivered,
+  };
+}
+
 export async function changeWorkspaceMemberRole(
   userId: string,
   workspaceId: string,
@@ -250,19 +371,28 @@ export async function changeWorkspaceMemberRole(
   }
 
   const previousRole = target.role;
-  target.role = input.role;
-  await target.save();
+  const updated = await WorkspaceMembershipModel.findOneAndUpdate(
+    {
+      _id: membershipId,
+      workspaceId: workspaceObjectId,
+      role: previousRole,
+      status: target.status,
+    },
+    { $set: { role: input.role } },
+    { new: true },
+  );
+  if (!updated) throw new AppError(409, 'MEMBERSHIP_CHANGED', 'Membership changed during role update');
   await WorkspaceAuditModel.create({
     workspaceId: workspaceObjectId,
     actorUserId: new Types.ObjectId(userId),
     targetUserId: target.userId,
     action: 'MEMBERSHIP_ROLE_CHANGED',
-    details: { previousRole, role: input.role },
+    details: { previousRole, role: updated.role },
   });
   return {
     id: target._id.toString(),
-    role: target.role,
-    status: target.status,
+    role: updated.role,
+    status: updated.status,
   };
 }
 
@@ -279,7 +409,14 @@ export async function removeWorkspaceMember(
   if (!target) throw new AppError(404, 'MEMBERSHIP_NOT_FOUND', 'Membership not found');
   if (target.role === 'OWNER') throw new AppError(403, 'OWNER_PROTECTED', 'The workspace owner cannot be removed');
 
-  await target.deleteOne();
+  const removed = await WorkspaceMembershipModel.deleteOne({
+    _id: membershipId,
+    workspaceId: workspaceObjectId,
+    role: target.role,
+  });
+  if (removed.deletedCount !== 1) {
+    throw new AppError(409, 'MEMBERSHIP_CHANGED', 'Membership changed before removal');
+  }
   await WorkspaceAuditModel.create({
     workspaceId: workspaceObjectId,
     actorUserId: new Types.ObjectId(userId),
@@ -307,50 +444,92 @@ export async function acceptWorkspaceInvitation(token: string, userId: string) {
     throw new AppError(403, 'INVITATION_EMAIL_MISMATCH', 'Invitation email does not match the authenticated user');
   }
 
-  const existing = await WorkspaceMembershipModel.findOne({
-    workspaceId: invitation.workspaceId,
-    userId: new Types.ObjectId(userId),
-  });
-  if (existing) {
-    throw new AppError(409, 'WORKSPACE_MEMBER_EXISTS', 'This user is already a workspace member');
-  }
-
-  const accepted = await WorkspaceInvitationModel.findOneAndUpdate(
+  const claimId = randomUUID();
+  const claimed = await WorkspaceInvitationModel.findOneAndUpdate(
     {
       _id: invitation._id,
       status: 'PENDING',
       expiresAt: { $gt: new Date() },
       tokenHash,
+      $or: [
+        { acceptanceClaimId: { $exists: false } },
+        { acceptanceClaimExpiresAt: { $lte: new Date() } },
+      ],
     },
     {
       $set: {
-        status: 'ACCEPTED',
-        acceptedAt: new Date(),
+        acceptanceClaimId: claimId,
+        acceptanceClaimExpiresAt: new Date(Date.now() + WORKSPACE_ACCEPTANCE_LEASE_MS),
+        acceptanceStartedAt: new Date(),
         acceptedUserId: new Types.ObjectId(userId),
       },
     },
     { new: true },
   );
-  if (!accepted) throw new AppError(409, 'INVITATION_ALREADY_USED', 'Invitation has already been used');
+  if (!claimed) throw new AppError(409, 'INVITATION_ALREADY_USED', 'Invitation has already been claimed or used');
 
-  try {
-    await WorkspaceMembershipModel.create({
-      workspaceId: invitation.workspaceId,
-      userId: new Types.ObjectId(userId),
-      role: invitation.role,
-      status: 'ACTIVE',
-      invitedBy: invitation.invitedBy,
-      joinedAt: new Date(),
-    });
-  } catch (error) {
-    await WorkspaceInvitationModel.updateOne(
-      { _id: invitation._id, status: 'ACCEPTED', acceptedUserId: new Types.ObjectId(userId) },
+  const existing = await WorkspaceMembershipModel.findOne({
+    workspaceId: invitation.workspaceId,
+    userId: new Types.ObjectId(userId),
+  });
+  if (existing) {
+    const recovered = await WorkspaceInvitationModel.updateOne(
       {
-        $set: { status: 'PENDING' },
-        $unset: { acceptedAt: '', acceptedUserId: '' },
+        _id: invitation._id,
+        status: 'PENDING',
+        acceptanceClaimId: claimId,
+        acceptedUserId: new Types.ObjectId(userId),
+      },
+      {
+        $set: {
+          status: 'ACCEPTED',
+          acceptedAt: new Date(),
+          acceptanceCompletedAt: new Date(),
+        },
+        $unset: { acceptanceClaimId: '', acceptanceClaimExpiresAt: '', acceptanceStartedAt: '' },
       },
     );
-    throw error;
+    if (recovered.matchedCount !== 1) {
+      throw new AppError(500, 'INVITATION_COMPLETION_FAILED', 'Invitation completion could not be recorded');
+    }
+    return {
+      workspaceId: invitation.workspaceId.toString(),
+      role: existing.role,
+    };
+  }
+
+  await WorkspaceMembershipModel.updateOne(
+    { workspaceId: invitation.workspaceId, userId: new Types.ObjectId(userId) },
+    {
+      $setOnInsert: {
+        workspaceId: invitation.workspaceId,
+        userId: new Types.ObjectId(userId),
+        role: invitation.role,
+        status: 'ACTIVE',
+        invitedBy: invitation.invitedBy,
+        joinedAt: new Date(),
+      },
+    },
+    { upsert: true },
+  );
+  const completed = await WorkspaceInvitationModel.updateOne(
+    {
+      _id: invitation._id,
+      status: 'PENDING',
+      acceptanceClaimId: claimId,
+      acceptedUserId: new Types.ObjectId(userId),
+    },
+    {
+      $set: {
+        status: 'ACCEPTED',
+        acceptedAt: new Date(),
+        acceptanceCompletedAt: new Date(),
+      },
+      $unset: { acceptanceClaimId: '', acceptanceClaimExpiresAt: '', acceptanceStartedAt: '' },
+    },
+  );
+  if (completed.matchedCount !== 1) {
+    throw new AppError(500, 'INVITATION_COMPLETION_FAILED', 'Invitation completion could not be recorded');
   }
   await WorkspaceAuditModel.create({
     workspaceId: invitation.workspaceId,
