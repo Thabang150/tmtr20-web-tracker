@@ -12,7 +12,7 @@ const MAX_RESOURCE_BYTES = 256 * 1024;
 const MAX_RESOURCES = 20;
 
 export async function runAudit(ownerId: string, websiteId: string) {
-  const website = await getOwnedWebsite(ownerId, websiteId);
+  const website = await getOwnedWebsite(ownerId, websiteId, ['OWNER', 'ADMIN']);
   if (website.status !== 'ACTIVE') {
     throw new AppError(409, 'WEBSITE_NOT_ACTIVE', 'Only active websites can be audited');
   }
@@ -118,9 +118,13 @@ export async function getLatestAudit(ownerId: string, websiteId: string) {
   return WebsiteAuditModel.findOne({ websiteId }).sort({ scanDate: -1 });
 }
 
-async function getOwnedWebsite(ownerId: string, websiteId: string) {
+async function getOwnedWebsite(
+  ownerId: string,
+  websiteId: string,
+  permittedRoles: Array<'OWNER' | 'ADMIN' | 'MEMBER' | 'VIEWER'> = ['OWNER', 'ADMIN', 'MEMBER', 'VIEWER'],
+) {
   if (!Types.ObjectId.isValid(websiteId)) throw new AppError(404, 'WEBSITE_NOT_FOUND', 'Website not found');
-  const ownedWebsiteId = await assertWebsiteAccess(ownerId, websiteId);
+  const ownedWebsiteId = await assertWebsiteAccess(ownerId, websiteId, permittedRoles);
   const website = await WebsiteModel.findById(ownedWebsiteId);
   if (!website) throw new AppError(404, 'WEBSITE_NOT_FOUND', 'Website not found');
   return website;

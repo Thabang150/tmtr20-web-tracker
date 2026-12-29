@@ -22,7 +22,11 @@ interface EventSummary {
   pageViews: number;
 }
 
-export async function assertWebsiteAccess(ownerId: string, websiteId: string): Promise<Types.ObjectId> {
+export async function assertWebsiteAccess(
+  ownerId: string,
+  websiteId: string,
+  permittedRoles: Array<'OWNER' | 'ADMIN' | 'MEMBER' | 'VIEWER'> = ['OWNER', 'ADMIN', 'MEMBER', 'VIEWER'],
+): Promise<Types.ObjectId> {
   if (!Types.ObjectId.isValid(websiteId)) {
     throw new AppError(404, 'WEBSITE_NOT_FOUND', 'Website not found');
   }
@@ -37,7 +41,7 @@ export async function assertWebsiteAccess(ownerId: string, websiteId: string): P
       userId: new Types.ObjectId(ownerId),
     }).select('role status').lean()
     : null;
-  if (!canUserAccessWebsite(website.ownerId.toString(), ownerId, membership)) {
+  if (!canUserAccessWebsite(website.ownerId.toString(), ownerId, membership, permittedRoles)) {
     throw new AppError(404, 'WEBSITE_NOT_FOUND', 'Website not found');
   }
   return new Types.ObjectId(websiteId);

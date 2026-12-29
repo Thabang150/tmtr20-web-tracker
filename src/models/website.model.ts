@@ -33,6 +33,8 @@ export interface Funnel {
 export interface Website {
   ownerId: Types.ObjectId;
   workspaceId?: Types.ObjectId;
+  workspaceMigrationClaimId?: string;
+  workspaceMigrationWorkspaceId?: Types.ObjectId;
   name: string;
   url: string;
   domain: string;
@@ -59,6 +61,8 @@ const websiteSchema = new Schema<Website, Model<Website>>(
   {
     ownerId: { type: Schema.Types.ObjectId, ref: 'User', required: true, index: true },
     workspaceId: { type: Schema.Types.ObjectId, ref: 'BusinessWorkspace', index: true },
+    workspaceMigrationClaimId: { type: String, trim: true, maxlength: 64, select: false },
+    workspaceMigrationWorkspaceId: { type: Schema.Types.ObjectId, ref: 'BusinessWorkspace', select: false },
     name: { type: String, required: true, trim: true, minlength: 2, maxlength: 150 },
     url: { type: String, required: true, trim: true },
     domain: { type: String, required: true, trim: true, lowercase: true, index: true },
@@ -86,5 +90,6 @@ const websiteSchema = new Schema<Website, Model<Website>>(
 
 websiteSchema.index({ ownerId: 1, status: 1 });
 websiteSchema.index({ workspaceId: 1, status: 1 });
+websiteSchema.index({ workspaceMigrationClaimId: 1 }, { unique: true, sparse: true });
 
 export const WebsiteModel = model<Website>('Website', websiteSchema);

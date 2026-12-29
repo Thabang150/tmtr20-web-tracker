@@ -10,7 +10,7 @@ import { assertWebsiteAccess } from './analytics.service.js';
 export async function createWebsite(ownerId: string, input: CreateWebsiteInput): Promise<WebsiteDocument> {
   let workspaceId: Types.ObjectId;
   if (input.workspaceId) {
-    workspaceId = await assertWorkspaceAccess(ownerId, input.workspaceId);
+    workspaceId = await assertWorkspaceAccess(ownerId, input.workspaceId, ['OWNER', 'ADMIN']);
   } else {
     const workspace = await createWorkspace(ownerId, { name: input.name });
     workspaceId = new Types.ObjectId(workspace.id);
@@ -76,9 +76,9 @@ export async function updateWebsite(
     updates.domain = normalized.domain;
   }
 
-  const ownedWebsiteId = await assertWebsiteAccess(ownerId, websiteId);
+  const ownedWebsiteId = await assertWebsiteAccess(ownerId, websiteId, ['OWNER', 'ADMIN']);
   const website = await WebsiteModel.findOneAndUpdate(
-    { _id: ownedWebsiteId, ownerId },
+    { _id: ownedWebsiteId },
     { $set: updates },
     { new: true, runValidators: true },
   );
@@ -92,9 +92,9 @@ export async function updateWebsite(
 
 export async function archiveWebsite(ownerId: string, websiteId: string): Promise<void> {
   assertObjectId(websiteId);
-  const ownedWebsiteId = await assertWebsiteAccess(ownerId, websiteId);
+  const ownedWebsiteId = await assertWebsiteAccess(ownerId, websiteId, ['OWNER', 'ADMIN']);
   const result = await WebsiteModel.updateOne(
-    { _id: ownedWebsiteId, ownerId },
+    { _id: ownedWebsiteId },
     { $set: { status: 'ARCHIVED' } },
   );
 

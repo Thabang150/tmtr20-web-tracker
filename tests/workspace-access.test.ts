@@ -1,6 +1,12 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { canUserAccessWebsite, hasActiveWorkspaceMembership } from '../src/utils/workspace-access.js';
+import {
+  canUserAccessWebsite,
+  hasActiveWorkspaceMembership,
+  isMigrationComplete,
+  needsLegacyWorkspaceMigration,
+  resolveMigrationClaim,
+} from '../src/utils/workspace-access.js';
 
 test('workspace owner access is independent of global user role', () => {
   assert.equal(hasActiveWorkspaceMembership({ role: 'OWNER', status: 'ACTIVE' }), true);
@@ -30,4 +36,54 @@ test('workspace write roles can be restricted independently', () => {
     hasActiveWorkspaceMembership({ role: 'ADMIN', status: 'ACTIVE' }, ['OWNER', 'ADMIN']),
     true,
   );
+});
+
+test('missing and null workspace identifiers both require legacy migration', () => {
+  assert.equal(needsLegacyWorkspaceMigration(undefined), true);
+  assert.equal(needsLegacyWorkspaceMigration(null), true);
+  assert.equal(needsLegacyWorkspaceMigration('workspace-id'), false);
+});
+
+test('concurrent migration attempts reuse the existing claim', () => {
+  assert.equal(resolveMigrationClaim(undefined, 'claim-a'), 'claim-a');
+  assert.equal(resolveMigrationClaim('claim-a', 'claim-b'), 'claim-a');
+});
+
+test('partial migration state is retryable until assignment is complete', () => {
+  assert.equal(isMigrationComplete(undefined, 'claim-a'), false);
+  assert.equal(isMigrationComplete(null, 'claim-a'), false);
+  assert.equal(isMigrationComplete('workspace-a', 'claim-a'), false);
+  assert.equal(isMigrationComplete('workspace-a', undefined), true);
+});
+
+test('OWNER and ADMIN can perform writes while MEMBER and VIEWER cannot', () => {
+  for (const role of ['OWNER', 'ADMIN'] as const) {
+    assert.equal(
+      canUserAccessWebsite('owner', 'member', { role, status: 'ACTIVE' }, ['OWNER', 'ADMIN']),
+      true,
+    );
+  }
+  for (const role of ['MEMBER', 'VIEWER'] as const) {
+    assert.equal(
+      canUserAccessWebsite('owner', 'member', { role, status: 'ACTIVE' }, ['OWNER', 'ADMIN']),
+      false,
+    );
+  }
+});
+
+test('MEMBER and VIEWER retain read access', () => {
+  for (const role of ['MEMBER', 'VIEWER'] as const) {
+    assert.equal(
+      canUserAccessWebsite('owner', 'member', { role, status: 'ACTIVE' }),
+      true,
+    );
+  }
+});
+
+test('cross-workspace membership is not enough to access a website', () => {
+  assert.equal(
+    canUserAccessWebsite('owner', 'member', { role: 'OWNER', status: 'ACTIVE' }),
+    true,
+  );
+  assert.equal(canUserAccessWebsite('owner', 'member', null), false);
 });

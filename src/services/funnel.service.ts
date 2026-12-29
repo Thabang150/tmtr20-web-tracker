@@ -9,7 +9,7 @@ export async function listFunnels(ownerId: string, websiteId: string) {
 }
 
 export async function createFunnel(ownerId: string, websiteId: string, input: FunnelInput) {
-  const website = await getWebsite(ownerId, websiteId);
+  const website = await getWebsite(ownerId, websiteId, ['OWNER', 'ADMIN']);
   const funnels = website.funnels ?? [];
   if (funnels.length >= 10 || funnels.some((funnel) => funnel.key === input.key)) {
     throw new AppError(409, 'FUNNEL_EXISTS', 'Funnel limit reached or key already exists');
@@ -22,7 +22,7 @@ export async function createFunnel(ownerId: string, websiteId: string, input: Fu
 }
 
 export async function updateFunnel(ownerId: string, websiteId: string, key: string, input: FunnelInput) {
-  const website = await getWebsite(ownerId, websiteId);
+  const website = await getWebsite(ownerId, websiteId, ['OWNER', 'ADMIN']);
   const funnels = website.funnels ?? [];
   const index = funnels.findIndex((funnel) => funnel.key === key);
   if (index < 0) throw new AppError(404, 'FUNNEL_NOT_FOUND', 'Funnel not found');
@@ -35,7 +35,7 @@ export async function updateFunnel(ownerId: string, websiteId: string, key: stri
 }
 
 export async function deleteFunnel(ownerId: string, websiteId: string, key: string): Promise<void> {
-  const website = await getWebsite(ownerId, websiteId);
+  const website = await getWebsite(ownerId, websiteId, ['OWNER', 'ADMIN']);
   const funnels = website.funnels ?? [];
   if (!funnels.some((funnel) => funnel.key === key)) throw new AppError(404, 'FUNNEL_NOT_FOUND', 'Funnel not found');
   website.funnels = funnels.filter((funnel) => funnel.key !== key);
@@ -49,8 +49,12 @@ export async function getFunnel(ownerId: string, websiteId: string, key: string)
   return funnel;
 }
 
-async function getWebsite(ownerId: string, websiteId: string) {
-  const ownedWebsiteId = await assertWebsiteAccess(ownerId, websiteId);
+async function getWebsite(
+  ownerId: string,
+  websiteId: string,
+  permittedRoles: Array<'OWNER' | 'ADMIN' | 'MEMBER' | 'VIEWER'> = ['OWNER', 'ADMIN', 'MEMBER', 'VIEWER'],
+) {
+  const ownedWebsiteId = await assertWebsiteAccess(ownerId, websiteId, permittedRoles);
   const website = await WebsiteModel.findById(ownedWebsiteId);
   if (!website) throw new AppError(404, 'WEBSITE_NOT_FOUND', 'Website not found');
   return website;

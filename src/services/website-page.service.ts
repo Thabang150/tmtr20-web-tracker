@@ -203,7 +203,16 @@ export async function listWebsitePages(
   page = 1,
   pageSize = DEFAULT_PAGE_SIZE,
 ): Promise<WebsitePageInventory> {
-  await ensureInitialWebsitePageDiscovery(ownerId, websiteId);
+  let canManageDiscovery = false;
+  try {
+    await assertWebsiteAccess(ownerId, websiteId, ['OWNER', 'ADMIN']);
+    canManageDiscovery = true;
+  } catch (error) {
+    if (!(error instanceof AppError)) throw error;
+  }
+  if (canManageDiscovery) {
+    await ensureInitialWebsitePageDiscovery(ownerId, websiteId);
+  }
   const ownedWebsiteId = await assertWebsiteAccess(ownerId, websiteId);
   const website = await WebsiteModel.findById(ownedWebsiteId)
     .select([
@@ -292,7 +301,7 @@ export async function getWebsitePage(ownerId: string, websiteId: string, pageId:
 }
 
 export async function refreshWebsitePageInventory(ownerId: string, websiteId: string) {
-  const website = await getOwnedWebsite(ownerId, websiteId);
+  const website = await getOwnedWebsite(ownerId, websiteId, ['OWNER', 'ADMIN']);
   if (website.status !== 'ACTIVE') {
     throw new AppError(409, 'WEBSITE_NOT_ACTIVE', 'Only active websites can refresh page inventory');
   }
@@ -588,8 +597,12 @@ async function discoverWebsitePagesFromSitemap(website: Website & { _id: Types.O
   };
 }
 
-async function getOwnedWebsite(ownerId: string, websiteId: string) {
-  const ownedWebsiteId = await assertWebsiteAccess(ownerId, websiteId);
+async function getOwnedWebsite(
+  ownerId: string,
+  websiteId: string,
+  permittedRoles: Array<'OWNER' | 'ADMIN' | 'MEMBER' | 'VIEWER'> = ['OWNER', 'ADMIN', 'MEMBER', 'VIEWER'],
+) {
+  const ownedWebsiteId = await assertWebsiteAccess(ownerId, websiteId, permittedRoles);
   const website = await WebsiteModel.findById(ownedWebsiteId);
   if (!website) throw new AppError(404, 'WEBSITE_NOT_FOUND', 'Website not found');
   return website;

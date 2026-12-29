@@ -5,6 +5,7 @@ import { BusinessWorkspaceModel, type BusinessWorkspaceStatus } from '../models/
 import { WorkspaceMembershipModel, type WorkspaceMembershipRole } from '../models/workspace-membership.model.js';
 import { WebsiteModel } from '../models/website.model.js';
 import type { CreateWorkspaceInput } from '../validators/workspace.validators.js';
+import { resolveMigrationClaim } from '../utils/workspace-access.js';
 
 export async function listAccessibleWorkspaces(userId: string) {
   await ensureLegacyWorkspaces(userId);
@@ -59,19 +60,47 @@ export async function createWorkspace(userId: string, input: CreateWorkspaceInpu
     slug = `${baseSlug}-${suffix}`;
   }
 
-  const workspace = await BusinessWorkspaceModel.create({
-    name: input.name,
-    slug,
-    status: 'ACTIVE',
-    createdBy: new Types.ObjectId(userId),
-  });
-  await WorkspaceMembershipModel.create({
-    workspaceId: workspace._id,
-    userId: new Types.ObjectId(userId),
-    role: 'OWNER',
-    status: 'ACTIVE',
-    joinedAt: new Date(),
-  });
+  let workspace;
+  try {
+    workspace = await BusinessWorkspaceModel.create({
+      name: input.name,
+      slug,
+      status: 'ACTIVE',
+      createdBy: new Types.ObjectId(userId),
+    });
+  } catch (error) {
+    if (!isDuplicateKeyError(error)) throw error;
+    slug = `${baseSlug}-${randomUUID().slice(0, 8)}`;
+    workspace = await BusinessWorkspaceModel.create({
+      name: input.name,
+      slug,
+      status: 'ACTIVE',
+      createdBy: new Types.ObjectId(userId),
+    });
+  }
+  const membershipResult = await WorkspaceMembershipModel.updateOne(
+    { workspaceId: workspace._id, userId: new Types.ObjectId(userId) },
+    {
+      $setOnInsert: {
+        workspaceId: workspace._id,
+        userId: new Types.ObjectId(userId),
+        role: 'OWNER',
+        status: 'ACTIVE',
+        joinedAt: new Date(),
+      },
+    },
+    { upsert: true },
+  );
+  if (!membershipResult.acknowledged) {
+    const rollback = await BusinessWorkspaceModel.deleteOne({
+      _id: workspace._id,
+      createdBy: new Types.ObjectId(userId),
+    });
+    if (!rollback.acknowledged) {
+      throw new AppError(500, 'WORKSPACE_CREATION_ROLLBACK_FAILED', 'Workspace creation rollback was not acknowledged.');
+    }
+    throw new AppError(500, 'WORKSPACE_CREATION_FAILED', 'Workspace membership could not be created.');
+  }
   return {
     ...workspace.toObject(),
     id: workspace._id.toString(),
@@ -109,34 +138,197 @@ export async function ensureWorkspaceForWebsite(userId: string, workspaceId: str
 }
 
 export async function ensureLegacyWorkspaces(userId: string): Promise<void> {
+  const ownerObjectId = new Types.ObjectId(userId);
   const legacyWebsites = await WebsiteModel.find({
-    ownerId: new Types.ObjectId(userId),
-    workspaceId: { $exists: false },
-  }).select('_id name').lean();
+    ownerId: ownerObjectId,
+    $or: [
+      { workspaceId: { $exists: false } },
+      { workspaceId: null },
+      { workspaceMigrationClaimId: { $exists: true } },
+    ],
+  }).select('_id name workspaceId workspaceMigrationClaimId workspaceMigrationWorkspaceId').lean();
 
   for (const website of legacyWebsites) {
-    const slugBase = slugify(website.name);
-    let slug = `${slugBase}-${randomUUID().slice(0, 8)}`;
-    while (await BusinessWorkspaceModel.exists({ slug })) {
-      slug = `${slugBase}-${randomUUID().slice(0, 8)}`;
-    }
-    const workspace = await BusinessWorkspaceModel.create({
-      name: website.name,
-      slug,
-      status: 'ACTIVE',
-      createdBy: new Types.ObjectId(userId),
-    });
-    await WorkspaceMembershipModel.create({
-      workspaceId: workspace._id,
-      userId: new Types.ObjectId(userId),
-      role: 'OWNER',
-      status: 'ACTIVE',
-      joinedAt: new Date(),
-    });
-    await WebsiteModel.updateOne(
-      { _id: website._id, ownerId: new Types.ObjectId(userId), workspaceId: { $exists: false } },
-      { $set: { workspaceId: workspace._id } },
+    await migrateLegacyWebsite(ownerObjectId, website);
+  }
+}
+
+async function migrateLegacyWebsite(
+  ownerId: Types.ObjectId,
+  website: {
+    _id: Types.ObjectId;
+    name: string;
+    workspaceId?: Types.ObjectId | null;
+    workspaceMigrationClaimId?: string;
+    workspaceMigrationWorkspaceId?: Types.ObjectId;
+  },
+): Promise<void> {
+  let claimId = website.workspaceMigrationClaimId;
+  let migrationWorkspaceId = website.workspaceMigrationWorkspaceId;
+
+  if (!claimId || !migrationWorkspaceId) {
+    claimId = resolveMigrationClaim(claimId, randomUUID());
+    migrationWorkspaceId = migrationWorkspaceId ?? new Types.ObjectId();
+    const claimed = await WebsiteModel.updateOne(
+      {
+        _id: website._id,
+        ownerId,
+        workspaceId: { $in: [null] },
+        workspaceMigrationClaimId: { $exists: false },
+      },
+      {
+        $set: {
+          workspaceMigrationClaimId: claimId,
+          workspaceMigrationWorkspaceId: migrationWorkspaceId,
+        },
+      },
     );
+    if (claimed.matchedCount !== 1) {
+      const current = await WebsiteModel.findById(website._id)
+        .select('_id name workspaceId workspaceMigrationClaimId workspaceMigrationWorkspaceId')
+        .lean();
+      if (!current) return;
+      if (current.workspaceId) return;
+      if (!current.workspaceMigrationClaimId || !current.workspaceMigrationWorkspaceId) {
+        throw new AppError(500, 'WORKSPACE_MIGRATION_FAILED', 'Legacy website migration could not be claimed safely.');
+      }
+      claimId = current.workspaceMigrationClaimId;
+      migrationWorkspaceId = current.workspaceMigrationWorkspaceId;
+    }
+  }
+
+  const slug = `${slugify(website.name)}-${randomUUID().slice(0, 8)}`;
+  try {
+    const workspaceResult = await BusinessWorkspaceModel.updateOne(
+      { _id: migrationWorkspaceId },
+      {
+        $setOnInsert: {
+          _id: migrationWorkspaceId,
+          name: website.name,
+          slug,
+          status: 'ACTIVE',
+          createdBy: ownerId,
+        },
+      },
+      { upsert: true },
+    );
+    if (!workspaceResult.acknowledged) {
+      throw new AppError(500, 'WORKSPACE_MIGRATION_FAILED', 'Workspace migration was not acknowledged.');
+    }
+
+    const membershipResult = await WorkspaceMembershipModel.updateOne(
+      {
+        workspaceId: migrationWorkspaceId,
+        userId: ownerId,
+      },
+      {
+        $setOnInsert: {
+          workspaceId: migrationWorkspaceId,
+          userId: ownerId,
+          role: 'OWNER',
+          status: 'ACTIVE',
+          invitedBy: ownerId,
+          joinedAt: new Date(),
+        },
+      },
+      { upsert: true },
+    );
+    if (!membershipResult.acknowledged) {
+      throw new AppError(500, 'WORKSPACE_MIGRATION_FAILED', 'Workspace membership migration was not acknowledged.');
+    }
+
+    const assigned = await WebsiteModel.updateOne(
+      {
+        _id: website._id,
+        ownerId,
+        workspaceMigrationClaimId: claimId,
+        workspaceMigrationWorkspaceId: migrationWorkspaceId,
+        workspaceId: { $in: [null] },
+      },
+      {
+        $set: { workspaceId: migrationWorkspaceId },
+        $unset: {
+          workspaceMigrationClaimId: '',
+          workspaceMigrationWorkspaceId: '',
+        },
+      },
+    );
+    if (assigned.matchedCount !== 1) {
+      const current = await WebsiteModel.findById(website._id)
+        .select('workspaceId workspaceMigrationClaimId')
+        .lean();
+      if (
+        current?.workspaceId?.toString() === migrationWorkspaceId.toString() &&
+        !current.workspaceMigrationClaimId
+      ) {
+        return;
+      }
+      throw new AppError(500, 'WORKSPACE_MIGRATION_FAILED', 'Legacy website migration could not be completed.');
+    }
+  } catch {
+    const current = await WebsiteModel.findById(website._id)
+      .select('workspaceId workspaceMigrationClaimId')
+      .lean();
+    if (current?.workspaceId?.toString() === migrationWorkspaceId.toString()) {
+      if (current.workspaceMigrationClaimId) {
+        const cleanup = await WebsiteModel.updateOne(
+          { _id: website._id, ownerId, workspaceId: migrationWorkspaceId },
+          {
+            $unset: {
+              workspaceMigrationClaimId: '',
+              workspaceMigrationWorkspaceId: '',
+            },
+          },
+        );
+        if (cleanup.matchedCount !== 1) {
+          throw new AppError(500, 'WORKSPACE_MIGRATION_RECOVERY_FAILED', 'Completed migration claim could not be cleared.');
+        }
+      }
+      return;
+    }
+    await rollbackLegacyWebsiteMigration(
+      website._id,
+      ownerId,
+      migrationWorkspaceId,
+      claimId,
+    );
+    throw new AppError(500, 'WORKSPACE_MIGRATION_FAILED', 'Legacy website migration failed and was reset for retry.');
+  }
+}
+
+async function rollbackLegacyWebsiteMigration(
+  websiteId: Types.ObjectId,
+  ownerId: Types.ObjectId,
+  migrationWorkspaceId: Types.ObjectId,
+  claimId: string,
+): Promise<void> {
+  const membershipRollback = await WorkspaceMembershipModel.deleteOne({
+    workspaceId: migrationWorkspaceId,
+    userId: ownerId,
+  });
+  const workspaceRollback = await BusinessWorkspaceModel.deleteOne({
+    _id: migrationWorkspaceId,
+    createdBy: ownerId,
+  });
+  const claimRollback = await WebsiteModel.updateOne(
+    {
+      _id: websiteId,
+      ownerId,
+      workspaceMigrationClaimId: claimId,
+    },
+    {
+      $unset: {
+        workspaceMigrationClaimId: '',
+        workspaceMigrationWorkspaceId: '',
+      },
+    },
+  );
+  if (
+    !membershipRollback.acknowledged ||
+    !workspaceRollback.acknowledged ||
+    !claimRollback.acknowledged
+  ) {
+    throw new AppError(500, 'WORKSPACE_MIGRATION_ROLLBACK_FAILED', 'Migration rollback was not acknowledged.');
   }
 }
 
@@ -159,4 +351,8 @@ function assertObjectId(value: string): void {
   if (!Types.ObjectId.isValid(value)) {
     throw new AppError(404, 'WORKSPACE_NOT_FOUND', 'Workspace not found');
   }
+}
+
+function isDuplicateKeyError(error: unknown): boolean {
+  return typeof error === 'object' && error !== null && 'code' in error && error.code === 11000;
 }

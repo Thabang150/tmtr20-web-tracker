@@ -260,6 +260,7 @@ export async function diagnosePageScreenshot(
   mode: ScreenshotDiagnosticMode;
 }> {
   const screenshotId = randomUUID();
+  await assertWebsiteAccess(ownerId, websiteId, ['OWNER', 'ADMIN']);
   let ownedPage: Awaited<ReturnType<typeof getOwnedPage>>;
   try {
     ownedPage = await getOwnedPage(ownerId, websiteId, pageId);
@@ -449,7 +450,8 @@ export async function queuePageScreenshotCapture(
   websiteId: string,
   pageId: string,
 ) {
-  const { websiteObjectId, pageObjectId, page } = await getOwnedPage(ownerId, websiteId, pageId);
+  const ownedWebsiteId = await assertWebsiteAccess(ownerId, websiteId, ['OWNER', 'ADMIN']);
+  const { pageObjectId, page } = await getOwnedPage(ownerId, websiteId, pageId);
   if (!isScreenshotStorageConfigured()) {
     throw new AppError(
       503,
@@ -458,7 +460,7 @@ export async function queuePageScreenshotCapture(
     );
   }
 
-  const job = await createCaptureJob(websiteObjectId, pageObjectId, page.canonicalPageKey);
+  const job = await createCaptureJob(ownedWebsiteId, pageObjectId, page.canonicalPageKey);
   void processPendingPageScreenshotCaptures();
   return {
     queued: job.status === 'pending',

@@ -67,7 +67,11 @@ export async function getLatestReport(ownerId: string, websiteId: string) {
   return MonthlyReportModel.findOne({ websiteId: websiteObjectId }).sort({ periodStart: -1 });
 }
 
-async function assertWebsiteAccess(ownerId: string, websiteId: string): Promise<Types.ObjectId> {
+async function assertWebsiteAccess(
+  ownerId: string,
+  websiteId: string,
+  permittedRoles: Array<'OWNER' | 'ADMIN' | 'MEMBER' | 'VIEWER'> = ['OWNER', 'ADMIN', 'MEMBER', 'VIEWER'],
+): Promise<Types.ObjectId> {
   if (!Types.ObjectId.isValid(websiteId)) throw new AppError(404, 'WEBSITE_NOT_FOUND', 'Website not found');
   const website = await WebsiteModel.findById(websiteId).select('_id ownerId workspaceId').lean();
   if (!website) throw new AppError(404, 'WEBSITE_NOT_FOUND', 'Website not found');
@@ -77,7 +81,7 @@ async function assertWebsiteAccess(ownerId: string, websiteId: string): Promise<
       userId: new Types.ObjectId(ownerId),
     }).select('role status').lean()
     : null;
-  if (!canUserAccessWebsite(website.ownerId.toString(), ownerId, membership)) {
+  if (!canUserAccessWebsite(website.ownerId.toString(), ownerId, membership, permittedRoles)) {
     throw new AppError(404, 'WEBSITE_NOT_FOUND', 'Website not found');
   }
   return new Types.ObjectId(websiteId);
@@ -119,11 +123,11 @@ export async function getReportPdf(ownerId: string, websiteId: string, reportId:
 }
 
 export async function sendReportEmail(ownerId: string, websiteId: string, reportId: string, input: ReportEmailInput = {}) {
-  const websiteObjectId = await assertWebsiteAccess(ownerId, websiteId);
+  const websiteObjectId = await assertWebsiteAccess(ownerId, websiteId, ['OWNER', 'ADMIN']);
   if (!Types.ObjectId.isValid(reportId)) throw new AppError(404, 'REPORT_NOT_FOUND', 'Report not found');
 
   const [website, report] = await Promise.all([
-    WebsiteModel.findOne({ _id: websiteObjectId, ownerId }),
+    WebsiteModel.findById(websiteObjectId),
     MonthlyReportModel.findOne({ _id: reportId, websiteId: websiteObjectId }),
   ]);
   if (!website || !report) throw new AppError(404, 'REPORT_NOT_FOUND', 'Report not found');
