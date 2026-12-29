@@ -60,6 +60,15 @@ Authenticated users can:
 - Archive websites instead of physically deleting them
 
 Tracking events are associated with a website through its active tracking ID.
+The persistent `WebsitePage` inventory is website-scoped and separate from date-limited top-page analytics. Tracked page views create or update active records; explicit inventory refresh parses `/sitemap.xml` and sitemap indexes, adding sitemap-only pages as unverified. Sitemap disappearance and failed fetches do not mark existing pages missing or removed.
+
+Authenticated page-inventory routes are:
+
+- `GET /api/websites/:id/pages` for a paginated inventory with date-range page-view counts
+- `GET /api/websites/:id/pages/:pageId` for page metadata
+- `POST /api/websites/:id/pages/refresh` to trigger bounded sitemap discovery
+
+Inventory URLs are canonicalized by website domain, normalized path, query ordering, and removal of common tracking and sensitive parameters. Sitemap fetches validate domain and redirects, pin requests to resolved public IPs, and enforce response, time, sitemap-file, and URL-count limits.
 
 ## Analytics
 
@@ -128,6 +137,7 @@ Cross-dimension intelligence is available at `GET /api/websites/:id/intelligence
 The same endpoint returns deterministic opportunities, problems, trends, anomalies, and recommendation IDs. Rules use minimum sample thresholds and equal-length UTC comparison periods. They describe measured patterns, not causal explanations or AI-generated conclusions. Frontend clients should render stable insight IDs and structured evidence rather than parsing message text.
 
 Behavior analytics also includes a heatmap data foundation. The tracker emits one normalized `click` point per ordinary click, excluding form controls, editable content, and elements marked with `data-tmtr20-no-track`. Coordinates are stored as integer basis points and aggregated into 1% page-position cells. The system stores no screenshots, cursor paths, or session video.
+Behavior click and scroll aggregates can be filtered using canonical page keys from the inventory. Scroll data consists of recorded threshold reach events; it is not continuous scroll tracking or a pixel-level heatmap.
 
 The authenticated dashboard routes remain protected while only the tracker asset and public tracking endpoint are configured for cross-origin use.
 

@@ -4,7 +4,8 @@ import { SessionModel } from '../models/session.model.js';
 import { WebsiteModel } from '../models/website.model.js';
 import { AppError } from '../middleware/error-handler.js';
 import { CONVERSION_EVENT_NAMES, type EventName } from '../models/event.model.js';
-import type { Funnel, FunnelStep } from '../models/website.model.js';
+import type { Funnel, FunnelStep, Website } from '../models/website.model.js';
+import { canonicalizeWebsitePageUrl } from '../utils/website-page-url.js';
 
 const CONVERSION_EVENTS = CONVERSION_EVENT_NAMES;
 
@@ -308,11 +309,12 @@ async function getAudienceBreakdown(match: Record<string, unknown>, field: strin
 }
 
 export async function getBehavior(websiteId: Types.ObjectId, range: DateRange) {
-  const [scrollDepth, engagement, outboundClicks, forms, interactionProblems, clicks] = await Promise.all([
+  const [website, scrollDepth, engagement, outboundClicks, forms, interactionProblems, clicks] = await Promise.all([
+    WebsiteModel.findById(websiteId).select('url domain').lean(),
     EventModel.aggregate([
       { $match: { ...eventMatch(websiteId, range), eventName: 'scroll_depth' } },
-      { $group: { _id: { pagePath: { $ifNull: ['$pagePath', '(unknown)'] }, depthPercent: '$metadata.depthPercent' }, reached: { $sum: 1 } } },
-      { $project: { _id: 0, pagePath: '$_id.pagePath', depthPercent: '$_id.depthPercent', reached: 1 } },
+      { $group: { _id: { pageUrl: { $cond: [{ $ne: [{ $ifNull: ['$pageUrl', ''] }, ''] }, '$pageUrl', { $ifNull: ['$pagePath', '(unknown)'] }] }, depthPercent: '$metadata.depthPercent' }, reached: { $sum: 1 } } },
+      { $project: { _id: 0, pagePath: '$_id.pageUrl', depthPercent: '$_id.depthPercent', reached: 1 } },
       { $sort: { pagePath: 1, depthPercent: 1 } },
     ]),
     SessionModel.aggregate([
@@ -344,14 +346,14 @@ export async function getBehavior(websiteId: Types.ObjectId, range: DateRange) {
       {
         $group: {
           _id: {
-            pagePath: { $ifNull: ['$pagePath', '(unknown)'] },
+            pageUrl: { $cond: [{ $ne: [{ $ifNull: ['$pageUrl', ''] }, ''] }, '$pageUrl', { $ifNull: ['$pagePath', '(unknown)'] }] },
             x: { $multiply: [{ $floor: { $divide: ['$metadata.x', 100] } }, 100] },
             y: { $multiply: [{ $floor: { $divide: ['$metadata.y', 100] } }, 100] },
           },
           clicks: { $sum: 1 },
         },
       },
-      { $project: { _id: 0, pagePath: '$_id.pagePath', x: '$_id.x', y: '$_id.y', clicks: 1 } },
+      { $project: { _id: 0, pagePath: '$_id.pageUrl', x: '$_id.x', y: '$_id.y', clicks: 1 } },
       { $sort: { clicks: -1 } },
       { $limit: 5000 },
     ]),
@@ -359,13 +361,86 @@ export async function getBehavior(websiteId: Types.ObjectId, range: DateRange) {
 
   return {
     period: periodResponse(range),
-    scrollDepth,
+    scrollDepth: website ? mergeScrollPages(website, scrollDepth) : scrollDepth,
     engagement: engagement[0] ?? { averageActiveMs: 0, sessions: 0, averageMaxScrollDepthPercent: 0 },
     outboundClicks,
     forms,
     interactionProblems,
-    clicks,
+    clicks: website ? mergeClickPages(website, clicks) : clicks,
   };
+}
+
+type BehaviorWebsite = Pick<Website, 'url' | 'domain'>;
+
+function mergeScrollPages(
+  website: BehaviorWebsite,
+  rows: Array<{ pagePath: string; depthPercent: number; reached: number }>,
+) {
+  const merged = new Map<string, {
+    pagePath: string;
+    depthPercent: number;
+    reached: number;
+    canonicalPageKey?: string;
+  }>();
+
+  for (const row of rows) {
+    const canonical = row.pagePath === '(unknown)'
+      ? null
+      : canonicalizeWebsitePageUrl(website, row.pagePath);
+    const key = canonical
+      ? `${canonical.canonicalPageKey}\u0000${row.depthPercent}`
+      : `unresolved\u0000${row.pagePath}\u0000${row.depthPercent}`;
+    const existing = merged.get(key);
+    if (existing) {
+      existing.reached += row.reached;
+    } else {
+      merged.set(key, {
+        pagePath: canonical?.canonicalPath ?? row.pagePath,
+        depthPercent: row.depthPercent,
+        reached: row.reached,
+        ...(canonical ? { canonicalPageKey: canonical.canonicalPageKey } : {}),
+      });
+    }
+  }
+
+  return [...merged.values()].sort((left, right) =>
+    left.pagePath.localeCompare(right.pagePath) || left.depthPercent - right.depthPercent);
+}
+
+function mergeClickPages(
+  website: BehaviorWebsite,
+  rows: Array<{ pagePath: string; x: number; y: number; clicks: number }>,
+) {
+  const merged = new Map<string, {
+    pagePath: string;
+    x: number;
+    y: number;
+    clicks: number;
+    canonicalPageKey?: string;
+  }>();
+
+  for (const row of rows) {
+    const canonical = row.pagePath === '(unknown)'
+      ? null
+      : canonicalizeWebsitePageUrl(website, row.pagePath);
+    const key = canonical
+      ? `${canonical.canonicalPageKey}\u0000${row.x}\u0000${row.y}`
+      : `unresolved\u0000${row.pagePath}\u0000${row.x}\u0000${row.y}`;
+    const existing = merged.get(key);
+    if (existing) {
+      existing.clicks += row.clicks;
+    } else {
+      merged.set(key, {
+        pagePath: canonical?.canonicalPath ?? row.pagePath,
+        x: row.x,
+        y: row.y,
+        clicks: row.clicks,
+        ...(canonical ? { canonicalPageKey: canonical.canonicalPageKey } : {}),
+      });
+    }
+  }
+
+  return [...merged.values()].sort((left, right) => right.clicks - left.clicks);
 }
 
 export async function getIntelligence(websiteId: Types.ObjectId, range: DateRange) {

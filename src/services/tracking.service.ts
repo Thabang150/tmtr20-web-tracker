@@ -6,9 +6,10 @@ import type { TrackEventInput } from '../validators/tracking.validators.js';
 import { randomUUID } from 'node:crypto';
 import { getAcquisitionData, hasAttribution } from '../utils/acquisition.utils.js';
 import { normalizeAudience } from '../utils/audience.utils.js';
+import { recordTrackedPageView } from './website-page.service.js';
 
 export async function trackEvent(input: TrackEventInput): Promise<void> {
-  const website = await WebsiteModel.findOne({ trackingId: input.trackingId, status: 'ACTIVE' }).select('_id');
+  const website = await WebsiteModel.findOne({ trackingId: input.trackingId, status: 'ACTIVE' }).select('_id url domain');
   if (!website) {
     throw new AppError(404, 'TRACKING_ID_NOT_FOUND', 'Tracking ID is invalid or inactive');
   }
@@ -21,6 +22,7 @@ export async function trackEvent(input: TrackEventInput): Promise<void> {
   const audience = normalizeAudience(input);
   const { eventId: _eventId, trackingId: _trackingId, timestamp: _timestamp, ...eventFields } = input;
 
+  let duplicateEvent = false;
   try {
     await EventModel.create({
       ...eventFields,
@@ -35,9 +37,17 @@ export async function trackEvent(input: TrackEventInput): Promise<void> {
     });
   } catch (error) {
     if (isDuplicateKeyError(error)) {
-      return;
+      duplicateEvent = true;
+    } else {
+      throw error;
     }
-    throw error;
+  }
+
+  if (duplicateEvent) {
+    if (input.eventName === 'page_view') {
+      await recordTrackedPageView(website, input, timestamp, receivedAt);
+    }
+    return;
   }
 
   const existingSession = await SessionModel.exists({
@@ -47,6 +57,9 @@ export async function trackEvent(input: TrackEventInput): Promise<void> {
 
   if (existingSession) {
     await updateExistingSession(website._id.toString(), input, timestamp, acquisition);
+    if (input.eventName === 'page_view') {
+      await recordTrackedPageView(website, input, timestamp, receivedAt);
+    }
     return;
   }
 
@@ -83,6 +96,10 @@ export async function trackEvent(input: TrackEventInput): Promise<void> {
     }
 
     await updateExistingSession(website._id.toString(), input, timestamp, acquisition);
+  }
+
+  if (input.eventName === 'page_view') {
+    await recordTrackedPageView(website, input, timestamp, receivedAt);
   }
 }
 

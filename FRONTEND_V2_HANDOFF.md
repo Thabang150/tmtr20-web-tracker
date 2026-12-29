@@ -373,7 +373,12 @@ Display a privacy note explaining that values are coarse browser hints, not iden
 
 ```http
 GET /api/websites/:id/behavior?startDate=...&endDate=...
+GET /api/websites/:id/pages?startDate=...&endDate=...&page=1&pageSize=100
+GET /api/websites/:id/pages/:pageId
+POST /api/websites/:id/pages/refresh
 ```
+
+The persistent page inventory is website-scoped and paginated. Inventory records include a stable SHA-256 canonical page key, readable path, status, discovery sources, timestamps, and page-view counts for the requested date range. The refresh action retrieves `/sitemap.xml` and any same-domain sitemap indexes; tracked page views also discover pages. Sitemap-only pages remain unverified, and sitemap disappearance does not mark pages removed.
 
 ### Response sections
 
@@ -393,9 +398,18 @@ Example:
     "sessions": 1200,
     "averageMaxScrollDepthPercent": 61.4
   },
+  "scrollDepth": [
+    {
+      "pagePath": "/pricing",
+      "canonicalPageKey": "a4e4dcb1a8b9a9ce19c2f71899d08e6417356d6a94a93cc6445f7a2b0661bc67",
+      "depthPercent": 75,
+      "reached": 42
+    }
+  ],
   "clicks": [
     {
       "pagePath": "/pricing",
+      "canonicalPageKey": "a4e4dcb1a8b9a9ce19c2f71899d08e6417356d6a94a93cc6445f7a2b0661bc67",
       "x": 4200,
       "y": 3100,
       "clicks": 18
@@ -418,7 +432,9 @@ Heatmap requirements:
 - Render clicks as cells over the selected page representation.
 - Explain that `x` and `y` are 1% buckets represented as basis points from `0` to `10000`.
 - Do not imply screenshots or session replay exist.
-- Filter heatmap by `pagePath`.
+- Select pages from the persistent inventory, including pages with no interaction events.
+- Filter click and scroll rows by their `canonicalPageKey`, which matches the inventory and merges equivalent URL variants.
+- Describe scroll rows as threshold-reach counts, not continuous scroll tracking.
 - Show an empty state when no clicks exist for the selected page.
 
 ## 12. Conversion Page

@@ -1,6 +1,8 @@
 import { Router } from 'express';
 import * as websiteController from '../controllers/website.controller.js';
+import * as websitePageController from '../controllers/website-page.controller.js';
 import { requireAuth } from '../middleware/auth.middleware.js';
+import rateLimit from 'express-rate-limit';
 
 export const websiteRouter = Router();
 
@@ -10,3 +12,10 @@ websiteRouter.get('/', websiteController.list);
 websiteRouter.get('/:id', websiteController.get);
 websiteRouter.patch('/:id', websiteController.update);
 websiteRouter.delete('/:id', websiteController.remove);
+websiteRouter.get('/:id/pages', websitePageController.list);
+websiteRouter.get('/:id/pages/:pageId', websitePageController.get);
+websiteRouter.post(
+  '/:id/pages/refresh',
+  rateLimit({ windowMs: 15 * 60 * 1000, limit: 3, standardHeaders: true, legacyHeaders: false }),
+  websitePageController.refresh,
+);

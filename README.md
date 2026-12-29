@@ -79,8 +79,12 @@ All website routes require `Authorization: Bearer <accessToken>`:
 - `GET /api/websites/:id` retrieves one owned website.
 - `PATCH /api/websites/:id` updates an owned website.
 - `DELETE /api/websites/:id` archives an owned website rather than physically deleting it.
+- `GET /api/websites/:id/pages` lists the persistent page inventory. It requires `startDate` and `endDate` and supports `page` and `pageSize` pagination; page-view counts use that date range.
+- `GET /api/websites/:id/pages/:pageId` retrieves metadata for one inventory page.
+- `POST /api/websites/:id/pages/refresh` explicitly discovers pages from `/sitemap.xml` and sitemap indexes.
 
 Website URLs must use `http` or `https`. URLs are normalized, domains are lowercased, and tracking IDs are generated server-side. The client cannot submit an `ownerId`.
+Page inventory is separate from date-limited top-page rankings. Each page uses a SHA-256 canonical key over its canonical URL. Valid tracked page views upsert active pages; sitemap-only discoveries remain unverified. Sitemap refresh validates each same-domain URL and redirect, resolves and pins public IP addresses, limits responses to 2 MiB, applies per-file and overall timeouts, and caps processing at 10 sitemap files and 5,000 page URLs. Refresh warnings are returned without marking pages missing or removed. Query strings are canonicalized and tracking or sensitive parameters are excluded from stored page identity.
 
 Example create request:
 
@@ -126,6 +130,7 @@ The authenticated `GET /api/websites/:id/intelligence` endpoint connects acquisi
 The intelligence response also includes deterministic opportunities, problems, trends, anomalies, and recommendation IDs. These are evidence-based patterns with minimum sample thresholds, not causal or AI-generated conclusions.
 
 The `click` event stores only normalized, bucketable coordinates for heatmap aggregation. It excludes form controls and editable content, and the backend does not store screenshots, cursor paths, or session video. Behavior and heatmap aggregates are available through the authenticated `GET /api/websites/:id/behavior` endpoint.
+Behavior click and scroll aggregates include canonical page keys so the dashboard can filter them against the persistent page inventory. Scroll results remain threshold-reach counts, not continuous scroll tracking.
 
 ## Real website tracking script
 
