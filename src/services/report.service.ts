@@ -19,7 +19,7 @@ interface ReportPeriod {
 }
 
 export async function generateMonthlyReport(ownerId: string, websiteId: string, input: MonthlyReportPeriodInput) {
-  const websiteObjectId = await assertWebsiteAccess(ownerId, websiteId);
+  const websiteObjectId = await assertWebsiteAccess(ownerId, websiteId, ['OWNER', 'ADMIN']);
   const period = { start: new Date(input.periodStart), end: new Date(input.periodEnd) };
   const existing = await MonthlyReportModel.findOne({ websiteId: websiteObjectId, periodStart: period.start, periodEnd: period.end });
   if (existing) {
@@ -150,7 +150,7 @@ export async function sendReportEmail(ownerId: string, websiteId: string, report
 }
 
 async function attachPdf(report: MonthlyReportDocument, ownerId: string, websiteId: string): Promise<void> {
-  const websiteObjectId = await assertWebsiteAccess(ownerId, websiteId);
+  const websiteObjectId = await assertWebsiteAccess(ownerId, websiteId, ['OWNER', 'ADMIN']);
   const website = await WebsiteModel.findById(websiteObjectId);
   if (!website) throw new AppError(404, 'WEBSITE_NOT_FOUND', 'Website not found');
   try {

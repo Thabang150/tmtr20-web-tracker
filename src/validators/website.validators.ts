@@ -13,6 +13,7 @@ export const createWebsiteSchema = z.object({
   url: websiteUrl,
   timezone: z.string().trim().min(1).max(100).default('UTC'),
   workspaceId: z.string().trim().min(1).max(24).optional(),
+  allowPersonalWorkspace: z.boolean().optional(),
 });
 
 export const updateWebsiteSchema = z.object({

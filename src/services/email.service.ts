@@ -113,6 +113,51 @@ export async function sendPasswordResetEmail(
   });
 }
 
+export async function sendWorkspaceInvitationEmail(
+  recipient: string,
+  workspaceName: string,
+  token: string,
+  expiresInDays: number,
+): Promise<string> {
+  if (!env.FRONTEND_BASE_URL) {
+    throw new AppError(503, 'EMAIL_NOT_CONFIGURED', 'Workspace invitation email delivery is not configured');
+  }
+
+  const frontendUrl = new URL(env.FRONTEND_BASE_URL);
+  if (env.NODE_ENV === 'production' && frontendUrl.protocol !== 'https:') {
+    throw new AppError(503, 'EMAIL_NOT_CONFIGURED', 'Workspace invitation email delivery is not configured');
+  }
+
+  const invitationUrl = new URL('/workspace-invitations/accept', frontendUrl);
+  invitationUrl.searchParams.set('token', token);
+  const encodedUrl = escapeHtml(invitationUrl.toString());
+  return sendWithResend({
+    from: getConfiguredFromAddress(),
+    to: recipient,
+    subject: `Join ${workspaceName} on TMTR20`,
+    text: [
+      'TMTR20 | WORKSPACE INVITATION',
+      '',
+      `You have been invited to join ${workspaceName}.`,
+      `Accept invitation: ${invitationUrl.toString()}`,
+      `This invitation expires in ${expiresInDays} days.`,
+      '',
+      'TMTR20 Website Intelligence',
+    ].join('\n'),
+    html: [
+      '<!doctype html>',
+      '<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"></head>',
+      '<body style="margin:0;padding:0;background:#f1f3f5;font-family:Arial,sans-serif;color:#15181d">',
+      '<div style="max-width:560px;margin:28px auto;padding:28px;background:#ffffff;border:1px solid #dfe3e8">',
+      '<p style="margin:0 0 8px;color:#2864dc;font-size:12px;font-weight:bold">TMTR20 WORKSPACE INVITATION</p>',
+      `<h1 style="margin:0 0 16px;font-size:24px">Join ${escapeHtml(workspaceName)}</h1>`,
+      `<p style="line-height:1.6">Use the secure link below to accept this one-time invitation. It expires in ${expiresInDays} days.</p>`,
+      `<p><a href="${encodedUrl}" style="display:inline-block;padding:12px 18px;background:#2864dc;color:#ffffff;text-decoration:none;font-weight:bold">Accept invitation</a></p>`,
+      '</div></body></html>',
+    ].join(''),
+  });
+}
+
 async function sendWithResend(email: Parameters<Resend['emails']['send']>[0]): Promise<string> {
   if (!resendClient) {
     throw new AppError(503, 'EMAIL_NOT_CONFIGURED', 'Email delivery is not configured');

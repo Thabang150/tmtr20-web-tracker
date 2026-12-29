@@ -12,6 +12,27 @@ export async function createWebsite(ownerId: string, input: CreateWebsiteInput):
   if (input.workspaceId) {
     workspaceId = await assertWorkspaceAccess(ownerId, input.workspaceId, ['OWNER', 'ADMIN']);
   } else {
+    const memberships = await WorkspaceMembershipModel.find({
+      userId: new Types.ObjectId(ownerId),
+      status: 'ACTIVE',
+    }).select('workspaceId').lean();
+    const existingWebsiteCount = await WebsiteModel.countDocuments({
+      ownerId: new Types.ObjectId(ownerId),
+    });
+    if (memberships.length > 0 || existingWebsiteCount > 0) {
+      throw new AppError(
+        400,
+        'WORKSPACE_SELECTION_REQUIRED',
+        'Select an accessible workspace before creating another website.',
+      );
+    }
+    if (input.allowPersonalWorkspace !== true) {
+      throw new AppError(
+        400,
+        'PERSONAL_WORKSPACE_NOT_AUTHORIZED',
+        'First-time website creation requires explicit personal-workspace authorization.',
+      );
+    }
     const workspace = await createWorkspace(ownerId, { name: input.name });
     workspaceId = new Types.ObjectId(workspace.id);
   }

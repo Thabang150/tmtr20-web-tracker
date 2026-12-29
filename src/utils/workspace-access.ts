@@ -42,3 +42,38 @@ export function isMigrationComplete(
 ): boolean {
   return workspaceId !== undefined && workspaceId !== null && !migrationClaimId;
 }
+
+export function canChangeWorkspaceRole(
+  actorRole: WorkspaceMembershipRole,
+  targetRole: WorkspaceMembershipRole,
+  nextRole: WorkspaceMembershipRole,
+): boolean {
+  if (targetRole === 'OWNER' || nextRole === 'OWNER') return false;
+  return actorRole === 'OWNER' || actorRole === 'ADMIN';
+}
+
+export function canRemoveWorkspaceMember(
+  actorRole: WorkspaceMembershipRole,
+  targetRole: WorkspaceMembershipRole,
+): boolean {
+  return targetRole !== 'OWNER' && (actorRole === 'OWNER' || actorRole === 'ADMIN');
+}
+
+export function isInvitationExpired(expiresAt: Date): boolean {
+  return expiresAt.getTime() <= Date.now();
+}
+
+export function isInvitationTokenOneTimeUse(status: string): boolean {
+  return status === 'PENDING';
+}
+
+export function needsExplicitWorkspaceSelection(
+  hasWorkspaceSelection: boolean,
+  hasExistingAccountData: boolean,
+): boolean {
+  return !hasWorkspaceSelection && hasExistingAccountData;
+}
+
+export function isPersonalWorkspaceAuthorizationExplicit(value: boolean): boolean {
+  return value === true;
+}

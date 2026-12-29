@@ -1,11 +1,21 @@
-import { randomUUID } from 'node:crypto';
+import { randomBytes, randomUUID } from 'node:crypto';
 import { Types } from 'mongoose';
 import { AppError } from '../middleware/error-handler.js';
 import { BusinessWorkspaceModel, type BusinessWorkspaceStatus } from '../models/business-workspace.model.js';
 import { WorkspaceMembershipModel, type WorkspaceMembershipRole } from '../models/workspace-membership.model.js';
+import { WorkspaceInvitationModel } from '../models/workspace-invitation.model.js';
+import { WorkspaceAuditModel } from '../models/workspace-audit.model.js';
 import { WebsiteModel } from '../models/website.model.js';
-import type { CreateWorkspaceInput } from '../validators/workspace.validators.js';
+import { UserModel } from '../models/user.model.js';
+import type {
+  CreateWorkspaceInput,
+  InviteWorkspaceMemberInput,
+  UpdateWorkspaceInput,
+  ChangeWorkspaceMemberRoleInput,
+} from '../validators/workspace.validators.js';
 import { resolveMigrationClaim } from '../utils/workspace-access.js';
+import { hashToken } from '../utils/token.utils.js';
+import { sendWorkspaceInvitationEmail } from './email.service.js';
 
 export async function listAccessibleWorkspaces(userId: string) {
   await ensureLegacyWorkspaces(userId);
@@ -48,6 +58,311 @@ export async function getAccessibleWorkspace(userId: string, workspaceId: string
     ...workspace,
     id: workspace._id.toString(),
     role: membership.role,
+  };
+}
+
+export async function updateWorkspace(
+  userId: string,
+  workspaceId: string,
+  input: UpdateWorkspaceInput,
+) {
+  const workspaceObjectId = await assertWorkspaceAccess(userId, workspaceId, ['OWNER', 'ADMIN']);
+  const workspace = await BusinessWorkspaceModel.findOneAndUpdate(
+    { _id: workspaceObjectId, status: { $ne: 'ARCHIVED' } },
+    { $set: { name: input.name } },
+    { new: true, runValidators: true },
+  ).lean();
+  if (!workspace) throw new AppError(404, 'WORKSPACE_NOT_FOUND', 'Workspace not found');
+  await WorkspaceAuditModel.create({
+    workspaceId: workspaceObjectId,
+    actorUserId: new Types.ObjectId(userId),
+    action: 'WORKSPACE_UPDATED',
+    details: { name: input.name },
+  });
+  return {
+    ...workspace,
+    id: workspace._id.toString(),
+  };
+}
+
+export async function listWorkspaceMembers(userId: string, workspaceId: string) {
+  const workspaceObjectId = await assertWorkspaceAccess(userId, workspaceId);
+  const [memberships, invitations] = await Promise.all([
+    WorkspaceMembershipModel.find({ workspaceId: workspaceObjectId }).lean(),
+    WorkspaceInvitationModel.find({
+      workspaceId: workspaceObjectId,
+      status: 'PENDING',
+      expiresAt: { $gt: new Date() },
+    }).lean(),
+  ]);
+  const userIds = memberships.map((membership) => membership.userId);
+  const users = await UserModel.find({ _id: { $in: userIds } })
+    .select('name email')
+    .lean();
+  const userById = new Map(users.map((user) => [user._id.toString(), user]));
+  return {
+    members: memberships.map((membership) => ({
+      id: membership._id.toString(),
+      userId: membership.userId.toString(),
+      name: userById.get(membership.userId.toString())?.name ?? 'Unknown user',
+      email: userById.get(membership.userId.toString())?.email ?? '',
+      role: membership.role,
+      status: membership.status,
+      joinedAt: membership.joinedAt,
+    })),
+    invitations: invitations.map((invitation) => ({
+      id: invitation._id.toString(),
+      email: invitation.email,
+      role: invitation.role,
+      status: invitation.status,
+      expiresAt: invitation.expiresAt,
+    })),
+  };
+}
+
+export async function inviteWorkspaceMember(
+  userId: string,
+  workspaceId: string,
+  input: InviteWorkspaceMemberInput,
+) {
+  const workspaceObjectId = await assertWorkspaceAccess(userId, workspaceId, ['OWNER', 'ADMIN']);
+  const callerMembership = await WorkspaceMembershipModel.findOne({
+    workspaceId: workspaceObjectId,
+    userId: new Types.ObjectId(userId),
+    status: 'ACTIVE',
+  }).lean();
+  if (!callerMembership) throw new AppError(403, 'WORKSPACE_PERMISSION_DENIED', 'Workspace permission denied');
+
+  const existingUser = await UserModel.findOne({ email: input.email }).select('_id').lean();
+  if (existingUser) {
+    const membership = await WorkspaceMembershipModel.findOne({
+      workspaceId: workspaceObjectId,
+      userId: existingUser._id,
+    }).lean();
+    if (membership) throw new AppError(409, 'WORKSPACE_MEMBER_EXISTS', 'This user is already a workspace member');
+  }
+
+  const activeInvitation = await WorkspaceInvitationModel.findOne({
+    workspaceId: workspaceObjectId,
+    email: input.email,
+    status: 'PENDING',
+    expiresAt: { $gt: new Date() },
+  }).lean();
+  if (activeInvitation) throw new AppError(409, 'INVITATION_ALREADY_PENDING', 'An active invitation already exists');
+
+  const token = randomBytes(32).toString('base64url');
+  const expiresAt = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000);
+  const invitation = await WorkspaceInvitationModel.create({
+    workspaceId: workspaceObjectId,
+    email: input.email,
+    role: input.role,
+    tokenHash: hashToken(token),
+    invitedBy: new Types.ObjectId(userId),
+    status: 'PENDING',
+    expiresAt,
+  });
+  await WorkspaceAuditModel.create({
+    workspaceId: workspaceObjectId,
+    actorUserId: new Types.ObjectId(userId),
+    targetEmail: input.email,
+    action: 'INVITATION_CREATED',
+    details: { role: input.role, invitationId: invitation._id.toString() },
+  });
+  let emailDelivered = false;
+  try {
+    await sendWorkspaceInvitationEmail(
+      input.email,
+      await workspaceNameForEmail(workspaceObjectId),
+      token,
+      7,
+    );
+    emailDelivered = true;
+  } catch {
+    emailDelivered = false;
+  }
+  return {
+    id: invitation._id.toString(),
+    email: invitation.email,
+    role: invitation.role,
+    status: invitation.status,
+    expiresAt: invitation.expiresAt,
+    emailDelivered,
+  };
+}
+
+async function workspaceNameForEmail(workspaceId: Types.ObjectId): Promise<string> {
+  const workspace = await BusinessWorkspaceModel.findById(workspaceId).select('name').lean();
+  return workspace?.name ?? 'Your workspace';
+}
+
+export async function revokeWorkspaceInvitation(
+  userId: string,
+  workspaceId: string,
+  invitationId: string,
+) {
+  const workspaceObjectId = await assertWorkspaceAccess(userId, workspaceId, ['OWNER', 'ADMIN']);
+  const invitation = await WorkspaceInvitationModel.findOneAndUpdate(
+    {
+      _id: invitationId,
+      workspaceId: workspaceObjectId,
+      status: 'PENDING',
+    },
+    {
+      $set: {
+        status: 'REVOKED',
+        revokedAt: new Date(),
+      },
+    },
+    { new: true },
+  );
+  if (!invitation) throw new AppError(404, 'INVITATION_NOT_FOUND', 'Invitation not found');
+  await WorkspaceAuditModel.create({
+    workspaceId: workspaceObjectId,
+    actorUserId: new Types.ObjectId(userId),
+    targetEmail: invitation.email,
+    action: 'INVITATION_REVOKED',
+  });
+  return { id: invitation._id.toString(), status: invitation.status };
+}
+
+export async function changeWorkspaceMemberRole(
+  userId: string,
+  workspaceId: string,
+  membershipId: string,
+  input: ChangeWorkspaceMemberRoleInput,
+) {
+  const workspaceObjectId = await assertWorkspaceAccess(userId, workspaceId, ['OWNER', 'ADMIN']);
+  const caller = await WorkspaceMembershipModel.findOne({
+    workspaceId: workspaceObjectId,
+    userId: new Types.ObjectId(userId),
+    status: 'ACTIVE',
+  }).lean();
+  if (!caller) throw new AppError(403, 'WORKSPACE_PERMISSION_DENIED', 'Workspace permission denied');
+
+  const target = await WorkspaceMembershipModel.findOne({
+    _id: membershipId,
+    workspaceId: workspaceObjectId,
+  });
+  if (!target) throw new AppError(404, 'MEMBERSHIP_NOT_FOUND', 'Membership not found');
+  if (target.role === 'OWNER') throw new AppError(403, 'OWNER_PROTECTED', 'The workspace owner cannot be changed');
+  if (caller.role === 'ADMIN' && target.userId.toString() === userId) {
+    throw new AppError(403, 'WORKSPACE_PERMISSION_DENIED', 'Administrators cannot change their own role');
+  }
+
+  const previousRole = target.role;
+  target.role = input.role;
+  await target.save();
+  await WorkspaceAuditModel.create({
+    workspaceId: workspaceObjectId,
+    actorUserId: new Types.ObjectId(userId),
+    targetUserId: target.userId,
+    action: 'MEMBERSHIP_ROLE_CHANGED',
+    details: { previousRole, role: input.role },
+  });
+  return {
+    id: target._id.toString(),
+    role: target.role,
+    status: target.status,
+  };
+}
+
+export async function removeWorkspaceMember(
+  userId: string,
+  workspaceId: string,
+  membershipId: string,
+) {
+  const workspaceObjectId = await assertWorkspaceAccess(userId, workspaceId, ['OWNER', 'ADMIN']);
+  const target = await WorkspaceMembershipModel.findOne({
+    _id: membershipId,
+    workspaceId: workspaceObjectId,
+  });
+  if (!target) throw new AppError(404, 'MEMBERSHIP_NOT_FOUND', 'Membership not found');
+  if (target.role === 'OWNER') throw new AppError(403, 'OWNER_PROTECTED', 'The workspace owner cannot be removed');
+
+  await target.deleteOne();
+  await WorkspaceAuditModel.create({
+    workspaceId: workspaceObjectId,
+    actorUserId: new Types.ObjectId(userId),
+    targetUserId: target.userId,
+    action: 'MEMBERSHIP_REMOVED',
+  });
+  return { id: target._id.toString(), removed: true };
+}
+
+export async function acceptWorkspaceInvitation(token: string, userId: string) {
+  const tokenHash = hashToken(token);
+  const invitation = await WorkspaceInvitationModel.findOne({
+    tokenHash,
+    status: 'PENDING',
+  }).select('+tokenHash');
+  if (!invitation) throw new AppError(404, 'INVITATION_NOT_FOUND', 'Invitation not found');
+  if (invitation.expiresAt.getTime() <= Date.now()) {
+    invitation.status = 'EXPIRED';
+    await invitation.save();
+    throw new AppError(410, 'INVITATION_EXPIRED', 'Invitation has expired');
+  }
+
+  const user = await UserModel.findById(userId).select('email');
+  if (!user || user.email.toLowerCase() !== invitation.email.toLowerCase()) {
+    throw new AppError(403, 'INVITATION_EMAIL_MISMATCH', 'Invitation email does not match the authenticated user');
+  }
+
+  const existing = await WorkspaceMembershipModel.findOne({
+    workspaceId: invitation.workspaceId,
+    userId: new Types.ObjectId(userId),
+  });
+  if (existing) {
+    throw new AppError(409, 'WORKSPACE_MEMBER_EXISTS', 'This user is already a workspace member');
+  }
+
+  const accepted = await WorkspaceInvitationModel.findOneAndUpdate(
+    {
+      _id: invitation._id,
+      status: 'PENDING',
+      expiresAt: { $gt: new Date() },
+      tokenHash,
+    },
+    {
+      $set: {
+        status: 'ACCEPTED',
+        acceptedAt: new Date(),
+        acceptedUserId: new Types.ObjectId(userId),
+      },
+    },
+    { new: true },
+  );
+  if (!accepted) throw new AppError(409, 'INVITATION_ALREADY_USED', 'Invitation has already been used');
+
+  try {
+    await WorkspaceMembershipModel.create({
+      workspaceId: invitation.workspaceId,
+      userId: new Types.ObjectId(userId),
+      role: invitation.role,
+      status: 'ACTIVE',
+      invitedBy: invitation.invitedBy,
+      joinedAt: new Date(),
+    });
+  } catch (error) {
+    await WorkspaceInvitationModel.updateOne(
+      { _id: invitation._id, status: 'ACCEPTED', acceptedUserId: new Types.ObjectId(userId) },
+      {
+        $set: { status: 'PENDING' },
+        $unset: { acceptedAt: '', acceptedUserId: '' },
+      },
+    );
+    throw error;
+  }
+  await WorkspaceAuditModel.create({
+    workspaceId: invitation.workspaceId,
+    actorUserId: new Types.ObjectId(userId),
+    targetUserId: new Types.ObjectId(userId),
+    targetEmail: invitation.email,
+    action: 'INVITATION_ACCEPTED',
+    details: { invitationId: invitation._id.toString(), role: invitation.role },
+  });
+  return {
+    workspaceId: invitation.workspaceId.toString(),
+    role: invitation.role,
   };
 }
 
@@ -265,70 +580,29 @@ async function migrateLegacyWebsite(
       }
       throw new AppError(500, 'WORKSPACE_MIGRATION_FAILED', 'Legacy website migration could not be completed.');
     }
-  } catch {
+  } catch (error) {
     const current = await WebsiteModel.findById(website._id)
-      .select('workspaceId workspaceMigrationClaimId')
+      .select('workspaceId workspaceMigrationClaimId workspaceMigrationWorkspaceId')
       .lean();
-    if (current?.workspaceId?.toString() === migrationWorkspaceId.toString()) {
-      if (current.workspaceMigrationClaimId) {
-        const cleanup = await WebsiteModel.updateOne(
-          { _id: website._id, ownerId, workspaceId: migrationWorkspaceId },
-          {
-            $unset: {
-              workspaceMigrationClaimId: '',
-              workspaceMigrationWorkspaceId: '',
-            },
-          },
-        );
-        if (cleanup.matchedCount !== 1) {
-          throw new AppError(500, 'WORKSPACE_MIGRATION_RECOVERY_FAILED', 'Completed migration claim could not be cleared.');
-        }
-      }
+    if (
+      current?.workspaceId?.toString() === migrationWorkspaceId.toString() &&
+      !current.workspaceMigrationClaimId
+    ) {
       return;
     }
-    await rollbackLegacyWebsiteMigration(
-      website._id,
-      ownerId,
-      migrationWorkspaceId,
-      claimId,
-    );
-    throw new AppError(500, 'WORKSPACE_MIGRATION_FAILED', 'Legacy website migration failed and was reset for retry.');
-  }
-}
+    if (current?.workspaceId) {
+      throw new AppError(500, 'WORKSPACE_MIGRATION_FAILED', 'Legacy website migration is assigned to another workspace.');
+    }
 
-async function rollbackLegacyWebsiteMigration(
-  websiteId: Types.ObjectId,
-  ownerId: Types.ObjectId,
-  migrationWorkspaceId: Types.ObjectId,
-  claimId: string,
-): Promise<void> {
-  const membershipRollback = await WorkspaceMembershipModel.deleteOne({
-    workspaceId: migrationWorkspaceId,
-    userId: ownerId,
-  });
-  const workspaceRollback = await BusinessWorkspaceModel.deleteOne({
-    _id: migrationWorkspaceId,
-    createdBy: ownerId,
-  });
-  const claimRollback = await WebsiteModel.updateOne(
-    {
-      _id: websiteId,
-      ownerId,
-      workspaceMigrationClaimId: claimId,
-    },
-    {
-      $unset: {
-        workspaceMigrationClaimId: '',
-        workspaceMigrationWorkspaceId: '',
-      },
-    },
-  );
-  if (
-    !membershipRollback.acknowledged ||
-    !workspaceRollback.acknowledged ||
-    !claimRollback.acknowledged
-  ) {
-    throw new AppError(500, 'WORKSPACE_MIGRATION_ROLLBACK_FAILED', 'Migration rollback was not acknowledged.');
+    const recoverableClaim = current?.workspaceMigrationClaimId === claimId &&
+      current.workspaceMigrationWorkspaceId?.toString() === migrationWorkspaceId.toString();
+    if (!recoverableClaim) {
+      throw new AppError(500, 'WORKSPACE_MIGRATION_FAILED', 'Legacy website migration claim changed during recovery.');
+    }
+
+    throw error instanceof AppError
+      ? error
+      : new AppError(500, 'WORKSPACE_MIGRATION_FAILED', 'Legacy website migration failed and can be retried.');
   }
 }
 

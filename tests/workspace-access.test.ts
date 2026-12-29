@@ -4,7 +4,9 @@ import {
   canUserAccessWebsite,
   hasActiveWorkspaceMembership,
   isMigrationComplete,
+  isPersonalWorkspaceAuthorizationExplicit,
   needsLegacyWorkspaceMigration,
+  needsExplicitWorkspaceSelection,
   resolveMigrationClaim,
 } from '../src/utils/workspace-access.js';
 
@@ -86,4 +88,15 @@ test('cross-workspace membership is not enough to access a website', () => {
     true,
   );
   assert.equal(canUserAccessWebsite('owner', 'member', null), false);
+});
+
+test('workspace selection is required for additional website creation', () => {
+  assert.equal(needsExplicitWorkspaceSelection(true, false), false);
+  assert.equal(needsExplicitWorkspaceSelection(false, true), true);
+  assert.equal(needsExplicitWorkspaceSelection(true, true), false);
+});
+
+test('personal workspace authorization is explicit', () => {
+  assert.equal(isPersonalWorkspaceAuthorizationExplicit(false), false);
+  assert.equal(isPersonalWorkspaceAuthorizationExplicit(true), true);
 });
