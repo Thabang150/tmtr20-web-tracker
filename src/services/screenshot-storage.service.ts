@@ -7,7 +7,7 @@ import {
 import { env } from '../config/env.js';
 
 export const SCREENSHOT_STORAGE_REQUEST_TIMEOUT_MS = 20_000;
-const MAX_SCREENSHOT_BYTES = 8 * 1024 * 1024;
+const MAX_SCREENSHOT_BYTES = 25 * 1024 * 1024;
 let client: S3Client | undefined;
 
 export function isScreenshotStorageConfigured(): boolean {

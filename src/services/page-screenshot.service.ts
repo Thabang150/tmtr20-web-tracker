@@ -1,9 +1,10 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { stat, unlink, writeFile } from 'node:fs/promises';
+import { mkdtemp, readFile, rm, stat, unlink, writeFile } from 'node:fs/promises';
 import { Types } from 'mongoose';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { chromium, type Browser, type BrowserContext, type Page, type Route } from 'playwright';
+import { captureAndStitch, CaptureFailure } from '../screenshot-capture/scroll-capture.js';
 import { env } from '../config/env.js';
 import { logger } from '../config/logger.js';
 import { AppError } from '../middleware/error-handler.js';
@@ -29,6 +30,7 @@ import {
 const VIEWPORT = { width: 1440, height: 1000 };
 const MAX_PAGE_HEIGHT = 6_000;
 const MAX_SCREENSHOT_BYTES = 8 * 1024 * 1024;
+const MAX_LAB_SCREENSHOT_BYTES = 25 * 1024 * 1024;
 const MAX_BROWSER_REQUESTS = 100;
 const MAX_CONCURRENT_RESOURCE_FETCHES = 8;
 const MAX_BROWSER_RESPONSE_BYTES = 20 * 1024 * 1024;
@@ -328,13 +330,20 @@ export async function diagnosePageScreenshot(
   try {
     let image: Awaited<ReturnType<typeof capturePublicPage>>;
     try {
-      image = await capturePublicPage(
-        page.canonicalUrl,
-        website.url,
-        website.domain,
-        screenshotId,
-        mode,
-      );
+      image = mode === 'full_page'
+        ? await captureLabPublicPage(
+          page.canonicalUrl,
+          website.url,
+          website.domain,
+          screenshotId,
+        )
+        : await capturePublicPage(
+          page.canonicalUrl,
+          website.url,
+          website.domain,
+          screenshotId,
+          mode,
+        );
     } catch (error) {
       const failure = asScreenshotFailure(error);
       logScreenshotFailure(screenshotId, failure);
@@ -616,7 +625,7 @@ async function executeCapture(capture: PageScreenshot & { _id: Types.ObjectId })
   ]);
   if (!website || !page) throw new Error('The capture target is unavailable');
 
-  const image = await capturePublicPage(
+  const image = await captureLabPublicPage(
     page.canonicalUrl,
     website.url,
     website.domain,
@@ -731,6 +740,135 @@ async function executeCapture(capture: PageScreenshot & { _id: Types.ObjectId })
       );
     }
   }
+}
+
+async function captureLabPublicPage(
+  targetValue: string,
+  websiteUrl: string,
+  websiteDomain: string,
+  screenshotId: string,
+): Promise<{
+  content: Buffer;
+  width: number;
+  height: number;
+  documentWidth: number;
+  documentHeight: number;
+  httpStatus: number;
+  finalUrl: string;
+  captureMode: 'full_page';
+  title?: string;
+}> {
+  const configuredUrl = new URL(websiteUrl);
+  const configuredPort = configuredUrl.port;
+  const target = validateBrowserTarget(targetValue, websiteDomain, configuredUrl, configuredPort);
+  const targetPort = target.port
+    ? Number(target.port)
+    : target.protocol === 'https:' ? 443 : 80;
+  const outputRoot = await mkdtemp(join(tmpdir(), 'tmtr20-screenshot-capture-'));
+  const startedAt = Date.now();
+  logCaptureDiagnostic({
+    screenshotId,
+    stage: 'LAB_FULL_PAGE_CAPTURE_START',
+    captureMode: 'full_page',
+    startedAt,
+  });
+
+  try {
+    const result = await captureAndStitch(
+      screenshotId,
+      {
+        url: target.toString(),
+        viewportWidth: VIEWPORT.width,
+        viewportHeight: VIEWPORT.height,
+        overlap: 100,
+        renderDelayMs: 180,
+        maxPageHeight: 12_000,
+        maxViewports: 40,
+        maxDurationMs: 120_000,
+        allowedHostname: target.hostname,
+        allowedPort: targetPort,
+      },
+      () => undefined,
+      outputRoot,
+    );
+    const stitchedPath = join(outputRoot, screenshotId, 'stitched.jpg');
+    const content = await readFile(stitchedPath);
+    if (content.byteLength > MAX_LAB_SCREENSHOT_BYTES) {
+      throw new ScreenshotSizeLimitError();
+    }
+    logCaptureDiagnostic({
+      screenshotId,
+      stage: 'LAB_FULL_PAGE_CAPTURE_SUCCESS',
+      captureMode: 'full_page',
+      startedAt,
+      documentDimensions: {
+        width: result.documentWidth,
+        height: result.documentHeight,
+      },
+      imageDimensions: { width: result.width, height: result.height },
+      screenshotBufferBytes: content.byteLength,
+    });
+    return {
+      content,
+      width: result.width,
+      height: result.height,
+      documentWidth: result.documentWidth,
+      documentHeight: result.documentHeight,
+      httpStatus: result.httpStatus,
+      finalUrl: result.finalUrl,
+      captureMode: 'full_page',
+      ...(result.title ? { title: result.title } : {}),
+    };
+  } catch (error) {
+    logCaptureDiagnostic({
+      screenshotId,
+      stage: 'LAB_FULL_PAGE_CAPTURE_FAILED',
+      captureMode: 'full_page',
+      startedAt,
+      error,
+      failureKind: 'LAB_FULL_PAGE_CAPTURE_FAILED',
+    });
+    throw mapLabCaptureFailure(error);
+  } finally {
+    try {
+      await rm(outputRoot, { recursive: true, force: true });
+    } catch (error) {
+      logger.warn(
+        {
+          screenshotId,
+          stage: 'lab_capture_temp_cleanup',
+          failureCode: 'CAPTURE_FAILED',
+          ...safeErrorDiagnostics(error),
+        },
+        'Screenshot lab temporary files could not be cleaned up',
+      );
+    }
+  }
+}
+
+function mapLabCaptureFailure(error: unknown): PageScreenshotFailure {
+  if (error instanceof PageScreenshotFailure) return error;
+  if (error instanceof CaptureFailure) {
+    if (
+      error.code === 'BROWSER_LAUNCH_FAILED' ||
+      error.code === 'BROWSER_LAUNCH_TIMEOUT' ||
+      error.code === 'BROWSER_NOT_INSTALLED'
+    ) {
+      return new PageScreenshotFailure('BROWSER_LAUNCH_FAILED', error);
+    }
+    if (
+      error.code === 'NAVIGATION_FAILED' ||
+      error.code === 'NAVIGATION_TIMEOUT' ||
+      error.code === 'UNSAFE_REDIRECT' ||
+      error.code === 'UNSAFE_DESTINATION'
+    ) {
+      return new PageScreenshotFailure('NAVIGATION_FAILED', error);
+    }
+  }
+  if (error instanceof ScreenshotSizeLimitError) {
+    return new PageScreenshotFailure('SCREENSHOT_GENERATION_FAILED', error);
+  }
+  return new PageScreenshotFailure('CAPTURE_FAILED', error);
 }
 
 async function capturePublicPage(
