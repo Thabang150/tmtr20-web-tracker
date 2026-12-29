@@ -8,6 +8,7 @@ export type SocialCredentials = {
   accessToken: string;
   refreshToken?: string;
   expiresAt?: Date;
+  grantedPermissions?: string[];
 };
 
 export function encryptSocialCredentials(credentials: SocialCredentials): string {
@@ -18,6 +19,7 @@ export function encryptSocialCredentials(credentials: SocialCredentials): string
     accessToken: credentials.accessToken,
     ...(credentials.refreshToken ? { refreshToken: credentials.refreshToken } : {}),
     ...(credentials.expiresAt ? { expiresAt: credentials.expiresAt.toISOString() } : {}),
+    ...(credentials.grantedPermissions ? { grantedPermissions: credentials.grantedPermissions } : {}),
   }), 'utf8');
   const encrypted = Buffer.concat([cipher.update(plaintext), cipher.final()]);
   const authTag = cipher.getAuthTag();
@@ -38,11 +40,13 @@ export function decryptSocialCredentials(payload: string): SocialCredentials {
     accessToken: string;
     refreshToken?: string;
     expiresAt?: string;
+    grantedPermissions?: string[];
   };
   const credentials: SocialCredentials = {
     accessToken: parsed.accessToken,
     ...(parsed.refreshToken ? { refreshToken: parsed.refreshToken } : {}),
     ...(parsed.expiresAt ? { expiresAt: new Date(parsed.expiresAt) } : {}),
+    ...(parsed.grantedPermissions ? { grantedPermissions: parsed.grantedPermissions } : {}),
   };
   if (!credentials.accessToken) throw new Error('Encrypted social credentials are incomplete');
   return credentials;

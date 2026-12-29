@@ -8,10 +8,10 @@ import type {
   SocialPlatformAdapter,
 } from './social-integration.types.js';
 
-const INSTAGRAM_AUTHORIZE_URL = 'https://api.instagram.com/oauth/authorize';
+const INSTAGRAM_AUTHORIZE_URL = 'https://www.instagram.com/oauth/authorize';
 const INSTAGRAM_TOKEN_URL = 'https://api.instagram.com/oauth/access_token';
 const API_BASE = 'https://graph.instagram.com';
-const DEFAULT_API_VERSION = 'v22.0';
+const DEFAULT_API_VERSION = 'v27.0';
 
 export class InstagramAdapter implements SocialPlatformAdapter {
   readonly platform = 'instagram' as const;
@@ -50,12 +50,18 @@ export class InstagramAdapter implements SocialPlatformAdapter {
     });
     const payload = await readJson(response);
     if (!response.ok) throw normalizeProviderError(payload);
-    const accessToken = stringField(payload, 'access_token');
+    const data = arrayField(payload, 'data');
+    const accessToken = stringField(payload, 'access_token') ??
+      (data.length > 0 ? stringField(data[0], 'access_token') : undefined);
     if (!accessToken) throw new Error('Instagram did not return an access token');
     const expiresIn = numberField(payload, 'expires_in');
+    const permissions = data.length > 0
+      ? stringField(data[0], 'permissions')?.split(',').map((value) => value.trim()).filter(Boolean)
+      : undefined;
     const shortLived: SocialCredentials = {
       accessToken,
       ...(expiresIn ? { expiresAt: new Date(Date.now() + expiresIn * 1000) } : {}),
+      ...(permissions ? { grantedPermissions: permissions } : {}),
     };
     return this.exchangeLongLivedToken(shortLived, configuration);
   }
@@ -82,7 +88,7 @@ export class InstagramAdapter implements SocialPlatformAdapter {
 
   async refreshCredentials(credentials: SocialCredentials): Promise<SocialCredentials> {
     const configuration = requireConfiguration();
-    const url = new URL(`${API_BASE}/${configuration.apiVersion}/refresh_access_token`);
+    const url = new URL(`${API_BASE}/refresh_access_token`);
     url.searchParams.set('grant_type', 'ig_refresh_token');
     url.searchParams.set('access_token', credentials.accessToken);
     const response = await fetch(url, { signal: AbortSignal.timeout(15_000) });
@@ -116,13 +122,29 @@ export class InstagramAdapter implements SocialPlatformAdapter {
 
   async getAccountMetrics(credentials: SocialCredentials, accountId: string): Promise<SocialMetric[]> {
     const configuration = requireConfiguration();
-    const url = new URL(`${API_BASE}/${configuration.apiVersion}/${encodeURIComponent(accountId)}/insights`);
-    url.searchParams.set('metric', 'reach,views,follower_count,profile_views,accounts_engaged,total_interactions');
-    url.searchParams.set('period', 'day');
-    url.searchParams.set('metric_type', 'total_value');
-    url.searchParams.set('access_token', credentials.accessToken);
-    const payload = await fetchProviderJson(url);
-    return extractInsights(payload);
+    const metrics: SocialMetric[] = [];
+    const followerUrl = new URL(`${API_BASE}/${configuration.apiVersion}/${encodeURIComponent(accountId)}/insights`);
+    followerUrl.searchParams.set('metric', 'follower_count');
+    followerUrl.searchParams.set('period', 'day');
+    followerUrl.searchParams.set('metric_type', 'time_series');
+    followerUrl.searchParams.set('access_token', credentials.accessToken);
+    try {
+      metrics.push(...extractInsights(await fetchProviderJson(followerUrl)));
+    } catch {
+      // Follower count is unavailable below the documented threshold or for unsupported accounts.
+    }
+
+    const totalsUrl = new URL(`${API_BASE}/${configuration.apiVersion}/${encodeURIComponent(accountId)}/insights`);
+    totalsUrl.searchParams.set('metric', 'reach,profile_views,accounts_engaged,total_interactions');
+    totalsUrl.searchParams.set('period', 'day');
+    totalsUrl.searchParams.set('metric_type', 'total_value');
+    totalsUrl.searchParams.set('access_token', credentials.accessToken);
+    try {
+      metrics.push(...extractInsights(await fetchProviderJson(totalsUrl)));
+    } catch {
+      // Individual account totals are optional and are omitted when unavailable.
+    }
+    return metrics;
   }
 
   async getMedia(credentials: SocialCredentials, accountId: string): Promise<SocialMediaItem[]> {
@@ -141,6 +163,7 @@ export class InstagramAdapter implements SocialPlatformAdapter {
         items.push({
           platformMediaId: id,
           mediaType: stringField(item, 'media_type'),
+          mediaProductType: stringField(item, 'media_product_type'),
           permalink: stringField(item, 'permalink'),
           caption: stringField(item, 'caption'),
           timestamp: dateField(item, 'timestamp'),
@@ -153,10 +176,17 @@ export class InstagramAdapter implements SocialPlatformAdapter {
     return items;
   }
 
-  async getMediaMetrics(credentials: SocialCredentials, mediaId: string): Promise<SocialMetric[]> {
+  async getMediaMetrics(credentials: SocialCredentials, mediaId: string, mediaProductType?: string): Promise<SocialMetric[]> {
     const configuration = requireConfiguration();
     const url = new URL(`${API_BASE}/${configuration.apiVersion}/${encodeURIComponent(mediaId)}/insights`);
-    url.searchParams.set('metric', 'views,reach,saved,shares,comments,likes,total_interactions');
+    const productType = (mediaProductType ?? '').toUpperCase();
+    const metrics =
+      productType === 'REELS'
+        ? 'views,reach,likes,comments,saved,shares,total_interactions'
+        : productType === 'STORY'
+          ? 'reach,replies,shares,views,profile_visits,profile_activity'
+          : 'views,reach,likes,comments,saved,shares,total_interactions';
+    url.searchParams.set('metric', metrics);
     url.searchParams.set('access_token', credentials.accessToken);
     const payload = await fetchProviderJson(url);
     return extractInsights(payload);

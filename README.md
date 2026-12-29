@@ -373,7 +373,7 @@ Instagram API with Instagram Login supports professional Instagram Business and 
 INSTAGRAM_APP_ID=
 INSTAGRAM_APP_SECRET=
 INSTAGRAM_OAUTH_CALLBACK_URL=https://<your-backend>.onrender.com/api/social/oauth/instagram/callback
-INSTAGRAM_API_VERSION=v22.0
+INSTAGRAM_API_VERSION=v27.0
 SOCIAL_TOKEN_ENCRYPTION_KEY=
 FRONTEND_BASE_URL=https://app.example.com
 ```

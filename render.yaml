@@ -45,7 +45,7 @@ services:
       - key: INSTAGRAM_OAUTH_CALLBACK_URL
         sync: false
       - key: INSTAGRAM_API_VERSION
-        value: v22.0
+        value: v27.0
       - key: SOCIAL_TOKEN_ENCRYPTION_KEY
         sync: false
       - key: RESEND_API_KEY

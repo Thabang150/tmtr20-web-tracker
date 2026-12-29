@@ -72,6 +72,17 @@ const envSchema = z.object({
       path: ['SOCIAL_TOKEN_ENCRYPTION_KEY'],
     });
   }
+  if (
+    configuration.NODE_ENV === 'production' &&
+    configuration.INSTAGRAM_OAUTH_CALLBACK_URL &&
+    new URL(configuration.INSTAGRAM_OAUTH_CALLBACK_URL).protocol !== 'https:'
+  ) {
+    context.addIssue({
+      code: z.ZodIssueCode.custom,
+      message: 'INSTAGRAM_OAUTH_CALLBACK_URL must use HTTPS in production',
+      path: ['INSTAGRAM_OAUTH_CALLBACK_URL'],
+    });
+  }
 });
 
 const parsedEnv = envSchema.safeParse(process.env);

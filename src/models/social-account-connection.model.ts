@@ -16,9 +16,13 @@ export interface SocialAccountConnection {
   encryptedCredentials: string;
   credentialsKeyVersion: number;
   grantedPermissions: string[];
+  requestedPermissions: string[];
+  verifiedPermissions: string[];
   status: SocialConnectionStatus;
   accessTokenExpiresAt?: Date;
   refreshTokenExpiresAt?: Date;
+  tokenIssuedAt?: Date;
+  tokenRefreshedAt?: Date;
   lastConnectedAt?: Date;
   lastSyncedAt?: Date;
   disconnectedAt?: Date;
@@ -39,9 +43,13 @@ const socialAccountConnectionSchema = new Schema<SocialAccountConnection, Model<
     encryptedCredentials: { type: String, required: true, select: false },
     credentialsKeyVersion: { type: Number, required: true, default: 1 },
     grantedPermissions: { type: [String], required: true, default: [] },
+    requestedPermissions: { type: [String], required: true, default: [] },
+    verifiedPermissions: { type: [String], required: true, default: [] },
     status: { type: String, enum: SOCIAL_CONNECTION_STATUSES, required: true, default: 'CONNECTED' },
     accessTokenExpiresAt: { type: Date },
     refreshTokenExpiresAt: { type: Date },
+    tokenIssuedAt: { type: Date },
+    tokenRefreshedAt: { type: Date },
     lastConnectedAt: { type: Date },
     lastSyncedAt: { type: Date },
     disconnectedAt: { type: Date },

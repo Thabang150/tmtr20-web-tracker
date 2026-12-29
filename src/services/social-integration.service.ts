@@ -64,6 +64,13 @@ export async function handleInstagramCallback(state: string, code?: string, prov
   try {
     const credentials = await instagramAdapter.exchangeCode(code);
     const profile = await instagramAdapter.identifyAccount(credentials);
+    const accountType = (profile.accountType ?? '').toUpperCase();
+    if (accountType === 'PERSONAL') {
+      throw new AppError(400, 'INSTAGRAM_PERSONAL_ACCOUNT', 'A professional Instagram account is required');
+    }
+    if (accountType && accountType !== 'BUSINESS' && accountType !== 'CREATOR') {
+      throw new AppError(400, 'INSTAGRAM_ACCOUNT_TYPE_UNVERIFIED', 'The Instagram account type could not be verified');
+    }
     const expiresAt = credentials.expiresAt;
     const connection = await SocialAccountConnectionModel.findOneAndUpdate(
       {
@@ -86,10 +93,14 @@ export async function handleInstagramCallback(state: string, code?: string, prov
             ...(expiresAt ? { expiresAt } : {}),
           }),
           credentialsKeyVersion: 1,
-          grantedPermissions: ['instagram_business_basic', 'instagram_business_manage_insights'],
+          grantedPermissions: credentials.grantedPermissions ?? [],
+          requestedPermissions: ['instagram_business_basic', 'instagram_business_manage_insights'],
+          verifiedPermissions: credentials.grantedPermissions ?? [],
           status: 'CONNECTED',
           accessTokenExpiresAt: expiresAt,
           lastConnectedAt: now,
+          tokenIssuedAt: now,
+          tokenRefreshedAt: now,
         },
         $unset: { disconnectedAt: '', lastSafeErrorCode: '' },
       },
@@ -199,7 +210,20 @@ async function runSocialSync(workspaceId: string, connectionId: string, actorUse
   try {
     let credentials = decryptSocialCredentials(connection.encryptedCredentials);
     if (credentials.expiresAt && new Date(credentials.expiresAt) <= new Date(Date.now() + 5 * 60 * 1000)) {
+      const expiresAt = new Date(credentials.expiresAt);
+      if (expiresAt <= new Date()) {
+        await SocialAccountConnectionModel.updateOne(
+          { _id: connection._id },
+          { $set: { status: 'REAUTH_REQUIRED', lastSafeErrorCode: 'TOKEN_EXPIRED' } },
+        );
+        throw new Error('Instagram token is expired and requires reauthorization');
+      }
+      const issuedAt = connection.tokenRefreshedAt ?? connection.tokenIssuedAt;
+      if (!issuedAt || issuedAt.getTime() > Date.now() - 24 * 60 * 60 * 1000) {
+        throw new Error('Instagram token is not eligible for refresh yet');
+      }
       credentials = await instagramAdapter.refreshCredentials(credentials);
+      const refreshedGrantedPermissions = credentials.grantedPermissions ?? [];
       await SocialAccountConnectionModel.updateOne(
         { _id: connection._id },
         {
@@ -210,6 +234,7 @@ async function runSocialSync(workspaceId: string, connectionId: string, actorUse
               ...(credentials.expiresAt ? { expiresAt: credentials.expiresAt } : {}),
             }),
             accessTokenExpiresAt: credentials.expiresAt,
+            tokenRefreshedAt: new Date(),
           },
         },
       );
@@ -219,7 +244,16 @@ async function runSocialSync(workspaceId: string, connectionId: string, actorUse
     const media = await instagramAdapter.getMedia(credentials, profile.platformAccountId);
     const metricRows = accountMetrics.map((metric) => metricRow(connection, 'account', profile.platformAccountId, metric));
     for (const item of media) {
-      const mediaMetrics = await instagramAdapter.getMediaMetrics(credentials, item.platformMediaId);
+      let mediaMetrics: Awaited<ReturnType<typeof instagramAdapter.getMediaMetrics>>;
+      try {
+        mediaMetrics = await instagramAdapter.getMediaMetrics(
+          credentials,
+          item.platformMediaId,
+          item.mediaProductType,
+        );
+      } catch {
+        mediaMetrics = [];
+      }
       metricRows.push(...mediaMetrics.map((metric) => metricRow(connection, 'media', item.platformMediaId, metric)));
     }
     if (metricRows.length > 0) {
@@ -344,7 +378,7 @@ function requireInstagramConfiguration() {
 function normalizeSafeError(error: unknown): string {
   if (typeof error === 'object' && error && 'code' in error) {
     const code = String((error as { code?: unknown }).code ?? '');
-    if (/^[A-Z0-Z0-9_]{1,100}$/.test(code)) return code;
+    if (/^[A-Z0-9_]{1,100}$/.test(code)) return code;
   }
   return 'INSTAGRAM_API_ERROR';
 }

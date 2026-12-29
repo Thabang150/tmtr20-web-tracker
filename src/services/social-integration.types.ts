@@ -7,6 +7,7 @@ export type SocialCredentials = {
   accessToken: string;
   refreshToken?: string;
   expiresAt?: Date;
+  grantedPermissions?: string[];
 };
 
 export type SocialAccountProfile = {
@@ -30,6 +31,7 @@ export type SocialMetric = {
 export type SocialMediaItem = {
   platformMediaId: string;
   mediaType?: string;
+  mediaProductType?: string;
   permalink?: string;
   caption?: string;
   timestamp?: Date;
@@ -43,7 +45,7 @@ export interface SocialPlatformAdapter {
   identifyAccount(credentials: SocialCredentials): Promise<SocialAccountProfile>;
   getAccountMetrics(credentials: SocialCredentials, accountId: string): Promise<SocialMetric[]>;
   getMedia(credentials: SocialCredentials, accountId: string): Promise<SocialMediaItem[]>;
-  getMediaMetrics(credentials: SocialCredentials, mediaId: string): Promise<SocialMetric[]>;
+  getMediaMetrics(credentials: SocialCredentials, mediaId: string, mediaProductType?: string): Promise<SocialMetric[]>;
   revoke(credentials: SocialCredentials): Promise<void>;
   normalizeError(error: unknown): { code: string; retryable: boolean };
 }
