@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { Types } from 'mongoose';
-import { chromium, type BrowserContext, type Route } from 'playwright';
+import { chromium, type Browser, type BrowserContext, type Page, type Route } from 'playwright';
 import { env } from '../config/env.js';
 import { logger } from '../config/logger.js';
 import { AppError } from '../middleware/error-handler.js';
@@ -33,6 +33,77 @@ const WORKER_LEASE_RENEW_MS = 15 * 1000;
 const AUTO_CAPTURE_PAGE_LIMIT = 10;
 const VERSION_LIST_LIMIT = 50;
 
+type PageScreenshotFailureCode =
+  | 'BROWSER_LAUNCH_FAILED'
+  | 'NAVIGATION_FAILED'
+  | 'SCREENSHOT_GENERATION_FAILED'
+  | 'STORAGE_FAILED'
+  | 'METADATA_PERSISTENCE_FAILED'
+  | 'CAPTURE_FAILED'
+  | 'CAPTURE_INTERRUPTED';
+
+const FAILURE_MESSAGES: Record<PageScreenshotFailureCode, string> = {
+  BROWSER_LAUNCH_FAILED: 'The screenshot browser could not be started. Please try again later.',
+  NAVIGATION_FAILED: 'The page could not be loaded for capture. Check that it is publicly accessible, then retry.',
+  SCREENSHOT_GENERATION_FAILED: 'The page loaded, but its screenshot could not be created. Please try again.',
+  STORAGE_FAILED: 'Screenshot storage is temporarily unavailable. Please try again later.',
+  METADATA_PERSISTENCE_FAILED: 'Screenshot details could not be saved. Please try again later.',
+  CAPTURE_FAILED: 'The public page could not be captured. Please try again.',
+  CAPTURE_INTERRUPTED: 'Capture was interrupted. You can try again.',
+};
+
+const SAFE_ERROR_NAMES = new Set([
+  'Error',
+  'TimeoutError',
+  'AbortError',
+  'TypeError',
+  'RangeError',
+  'MongoServerError',
+  'MongoNetworkError',
+  'MongoServerSelectionError',
+  'MongoBulkWriteError',
+  'S3ServiceException',
+  'NoSuchBucket',
+  'NoSuchKey',
+  'AccessDenied',
+  'InvalidAccessKeyId',
+  'SignatureDoesNotMatch',
+  'CredentialsProviderError',
+]);
+
+const SAFE_PROVIDER_CODES = new Set([
+  'AccessDenied',
+  'NoSuchBucket',
+  'NoSuchKey',
+  'InvalidAccessKeyId',
+  'SignatureDoesNotMatch',
+  'SlowDown',
+  'ServiceUnavailable',
+  'RequestTimeout',
+  'InternalError',
+  'EntityTooLarge',
+  'ExpiredToken',
+  'InvalidToken',
+  'InvalidRequest',
+  'ECONNRESET',
+  'ECONNREFUSED',
+  'ETIMEDOUT',
+  'EHOSTUNREACH',
+  'ENOTFOUND',
+  'EAI_AGAIN',
+  'ECONNABORTED',
+]);
+
+class PageScreenshotFailure extends Error {
+  constructor(
+    readonly code: PageScreenshotFailureCode,
+    readonly originalError: unknown,
+  ) {
+    super(FAILURE_MESSAGES[code]);
+    this.name = 'PageScreenshotFailure';
+  }
+}
+
 export type PageScreenshotMetadata = {
   id: string;
   canonicalPageKey: string;
@@ -51,6 +122,12 @@ export type PageScreenshotInventory = {
   captureStatus: PageScreenshot['status'] | 'not_captured';
   activeCapture?: PageScreenshotMetadata;
   latest?: PageScreenshotMetadata;
+  latestAttempt?: {
+    status: 'failed';
+    failureCode: PageScreenshotFailureCode;
+    failureMessage: string;
+    createdAt: string;
+  };
   versions: PageScreenshotMetadata[];
   versionCount: number;
 };
@@ -61,7 +138,7 @@ export async function listPageScreenshots(
   pageId: string,
 ): Promise<PageScreenshotInventory> {
   const { websiteObjectId, pageObjectId } = await getOwnedPage(ownerId, websiteId, pageId);
-  const [versions, activeCapture, latestAttempt, versionCount] = await Promise.all([
+  const [versions, activeCapture, latestAttempt, latestFailure, versionCount] = await Promise.all([
     PageScreenshotModel.find({
       websiteId: websiteObjectId,
       websitePageId: pageObjectId,
@@ -79,6 +156,11 @@ export async function listPageScreenshots(
       websiteId: websiteObjectId,
       websitePageId: pageObjectId,
     }).sort({ createdAt: -1 }).lean(),
+    PageScreenshotModel.findOne({
+      websiteId: websiteObjectId,
+      websitePageId: pageObjectId,
+      status: 'failed',
+    }).sort({ createdAt: -1 }).lean(),
     PageScreenshotModel.countDocuments({
       websiteId: websiteObjectId,
       websitePageId: pageObjectId,
@@ -93,6 +175,9 @@ export async function listPageScreenshots(
     captureStatus: statusRecord?.status ?? 'not_captured',
     ...(activeCapture ? { activeCapture: toMetadata(activeCapture) } : {}),
     ...(latest ? { latest: toMetadata(latest) } : {}),
+    ...(latestFailure
+      ? { latestAttempt: toFailureMetadata(latestFailure) }
+      : {}),
     versions: versions.map(toMetadata),
     versionCount,
   };
@@ -203,8 +288,11 @@ export async function processPendingPageScreenshotCaptures(): Promise<void> {
       void PageScreenshotWorkerLeaseModel.updateOne(
         { _id: 'global', lockToken: leaseToken },
         { $set: { lockedUntil: new Date(Date.now() + WORKER_LEASE_MS) } },
-      ).catch(() => {
-        logger.error('Page screenshot worker lease renewal failed');
+      ).catch((error: unknown) => {
+        logger.error(
+          { stage: 'worker_lease_renewal', failureCode: 'CAPTURE_FAILED', ...safeErrorDiagnostics(error) },
+          'Page screenshot worker lease renewal failed',
+        );
       });
     }, WORKER_LEASE_RENEW_MS);
     leaseTimer.unref();
@@ -218,22 +306,34 @@ export async function processPendingPageScreenshotCaptures(): Promise<void> {
 
     try {
       await executeCapture(capture);
-    } catch {
-      await PageScreenshotModel.updateOne(
-        { _id: capture._id, status: 'running' },
-        {
-          $set: {
-            status: 'failed',
-            activeCapture: false,
-            failureCode: 'CAPTURE_FAILED',
-            failureMessage: 'The public page could not be captured. You can try again.',
+    } catch (error) {
+      const failure = asScreenshotFailure(error);
+      try {
+        const result = await PageScreenshotModel.updateOne(
+          { _id: capture._id, status: 'running' },
+          {
+            $set: {
+              status: 'failed',
+              activeCapture: false,
+              failureCode: failure.code,
+              failureMessage: FAILURE_MESSAGES[failure.code],
+            },
           },
-        },
-      );
-      logger.warn({ screenshotId: capture._id.toString() }, 'Page screenshot capture failed');
+        );
+        if (result.matchedCount === 0) {
+          throw new Error('Failure metadata update did not match a running screenshot');
+        }
+      } catch (metadataError) {
+        logScreenshotFailure(capture._id.toString(), failure, metadataError);
+        return;
+      }
+      logScreenshotFailure(capture._id.toString(), failure);
     }
-  } catch {
-    logger.error('Page screenshot capture worker failed');
+  } catch (error) {
+    logger.error(
+      { stage: 'worker', failureCode: 'CAPTURE_FAILED', ...safeErrorDiagnostics(error) },
+      'Page screenshot capture worker failed',
+    );
   } finally {
     if (leaseTimer) clearInterval(leaseTimer);
     if (hasWorkerLease) {
@@ -242,8 +342,11 @@ export async function processPendingPageScreenshotCaptures(): Promise<void> {
           { _id: 'global', lockToken: leaseToken },
           { $set: { lockedUntil: new Date(0) }, $unset: { lockToken: '' } },
         );
-      } catch {
-        logger.error('Page screenshot worker lease release failed');
+      } catch (error) {
+        logger.error(
+          { stage: 'worker_lease_release', failureCode: 'CAPTURE_FAILED', ...safeErrorDiagnostics(error) },
+          'Page screenshot worker lease release failed',
+        );
       }
     }
     captureProcessorRunning = false;
@@ -261,28 +364,21 @@ async function executeCapture(capture: PageScreenshot & { _id: Types.ObjectId })
   ]);
   if (!website || !page) throw new Error('The capture target is unavailable');
 
-  const image = await capturePublicPage(page.canonicalUrl, website.url, website.domain);
+  const image = await capturePublicPage(
+    page.canonicalUrl,
+    website.url,
+    website.domain,
+    capture._id.toString(),
+  );
   const storageKey = `page-screenshots/${capture.websiteId.toString()}/${capture.websitePageId.toString()}/${randomUUID()}.jpg`;
   try {
     await storeScreenshot(storageKey, image.content);
-  } catch {
-    await PageScreenshotModel.updateOne(
-      { _id: capture._id, status: 'running' },
-      {
-        $set: {
-          status: 'failed',
-          activeCapture: false,
-          failureCode: 'STORAGE_FAILED',
-          failureMessage: 'Screenshot storage is temporarily unavailable. You can try again.',
-        },
-      },
-    );
-    logger.error({ screenshotId: capture._id.toString() }, 'Screenshot object could not be stored');
-    return;
+  } catch (error) {
+    throw new PageScreenshotFailure('STORAGE_FAILED', error);
   }
 
   try {
-    await PageScreenshotModel.updateOne(
+    const result = await PageScreenshotModel.updateOne(
       { _id: capture._id, status: 'running' },
       {
         $set: {
@@ -297,13 +393,24 @@ async function executeCapture(capture: PageScreenshot & { _id: Types.ObjectId })
         $unset: { failureCode: '', failureMessage: '' },
       },
     );
+    if (result.matchedCount === 0) {
+      throw new Error('Screenshot metadata update did not match a running screenshot');
+    }
   } catch (error) {
     try {
       await deleteScreenshot(storageKey);
-    } catch {
-      logger.error({ screenshotId: capture._id.toString() }, 'Orphaned screenshot cleanup failed');
+    } catch (cleanupError) {
+      logger.error(
+        {
+          screenshotId: capture._id.toString(),
+          stage: 'storage_cleanup',
+          failureCode: 'METADATA_PERSISTENCE_FAILED',
+          ...safeErrorDiagnostics(cleanupError),
+        },
+        'Orphaned screenshot cleanup failed',
+      );
     }
-    throw error;
+    throw new PageScreenshotFailure('METADATA_PERSISTENCE_FAILED', error);
   }
   if (image.title) {
     try {
@@ -311,8 +418,15 @@ async function executeCapture(capture: PageScreenshot & { _id: Types.ObjectId })
         { _id: page._id, websiteId: website._id },
         { $set: { title: image.title.slice(0, 500) } },
       );
-    } catch {
-      logger.warn({ websiteId: website._id.toString() }, 'Captured page title could not be saved');
+    } catch (error) {
+      logger.warn(
+        {
+          screenshotId: capture._id.toString(),
+          failureCode: 'METADATA_PERSISTENCE_FAILED',
+          ...safeErrorDiagnostics(error),
+        },
+        'Captured page title could not be saved',
+      );
     }
   }
   const finalPage = canonicalizeWebsitePageUrl(website, image.finalUrl);
@@ -333,8 +447,15 @@ async function executeCapture(capture: PageScreenshot & { _id: Types.ObjectId })
           ...(!wasRedirected ? { $unset: { redirectDestination: '' } } : {}),
         },
       );
-    } catch {
-      logger.warn({ websiteId: website._id.toString() }, 'Verified page status could not be saved');
+    } catch (error) {
+      logger.warn(
+        {
+          screenshotId: capture._id.toString(),
+          failureCode: 'METADATA_PERSISTENCE_FAILED',
+          ...safeErrorDiagnostics(error),
+        },
+        'Verified page status could not be saved',
+      );
     }
   }
 }
@@ -343,6 +464,7 @@ async function capturePublicPage(
   targetValue: string,
   websiteUrl: string,
   websiteDomain: string,
+  screenshotId: string,
 ): Promise<{
   content: Buffer;
   width: number;
@@ -354,135 +476,180 @@ async function capturePublicPage(
   const configuredUrl = new URL(websiteUrl);
   const configuredPort = configuredUrl.port;
   const target = validateBrowserTarget(targetValue, websiteDomain, configuredUrl, configuredPort);
-  const browser = await chromium.launch({ headless: true, timeout: 15_000 });
-  let context: BrowserContext | undefined;
+  let browser: Browser;
   try {
-    context = await browser.newContext({
-      viewport: VIEWPORT,
-      deviceScaleFactor: 1,
-      serviceWorkers: 'block',
-      acceptDownloads: false,
-    });
-    let requestCount = 0;
-    let responseBytes = 0;
-    let activeResourceFetches = 0;
-    const waitingResourceFetches: Array<() => void> = [];
-    await context.route('**/*', async (route: Route) => {
-      const requestUrl = route.request().url();
-      if (/^(?:data|blob|about):/i.test(requestUrl)) {
-        await route.continue();
-        return;
-      }
-      if (++requestCount > MAX_BROWSER_REQUESTS || route.request().method() !== 'GET') {
-        await route.abort('blockedbyclient');
-        return;
-      }
-
-      try {
-        validateBrowserTarget(requestUrl, websiteDomain, configuredUrl, configuredPort);
-        if (activeResourceFetches >= MAX_CONCURRENT_RESOURCE_FETCHES) {
-          await new Promise<void>((resolve) => waitingResourceFetches.push(resolve));
+    browser = await chromium.launch({ headless: true, timeout: 15_000 });
+  } catch (error) {
+    throw new PageScreenshotFailure('BROWSER_LAUNCH_FAILED', error);
+  }
+  let context: BrowserContext | undefined;
+  let page: Page;
+  let hasPrimaryError = false;
+  try {
+    try {
+      context = await browser.newContext({
+        viewport: VIEWPORT,
+        deviceScaleFactor: 1,
+        serviceWorkers: 'block',
+        acceptDownloads: false,
+      });
+      let requestCount = 0;
+      let responseBytes = 0;
+      let activeResourceFetches = 0;
+      const waitingResourceFetches: Array<() => void> = [];
+      await context.route('**/*', async (route: Route) => {
+        const requestUrl = route.request().url();
+        if (/^(?:data|blob|about):/i.test(requestUrl)) {
+          await route.continue();
+          return;
         }
-        activeResourceFetches += 1;
-        let response;
-        try {
-          response = await fetchSafeWebsiteResource(
-            requestUrl,
-            websiteDomain,
-            configuredPort,
-            BROWSER_REQUEST_TIMEOUT_MS,
-            () => false,
-          );
-        } finally {
-          activeResourceFetches -= 1;
-          waitingResourceFetches.shift()?.();
-        }
-        responseBytes += response.bodyBuffer.byteLength;
-        if (responseBytes > MAX_BROWSER_RESPONSE_BYTES) {
+        if (++requestCount > MAX_BROWSER_REQUESTS || route.request().method() !== 'GET') {
           await route.abort('blockedbyclient');
           return;
         }
-        const headers: Record<string, string> = {};
-        if (response.contentType && /^[\w.+-]+\/[\w.+-]+(?:\s*;\s*[\w=.+-]+)*$/.test(response.contentType)) {
-          headers['content-type'] = response.contentType;
-        }
-        if (response.location) headers.location = response.location;
-        await route.fulfill({
-          status: response.status,
-          headers,
-          body: response.bodyBuffer,
-        });
-      } catch {
+
         try {
-          await route.abort('blockedbyclient');
+          validateBrowserTarget(requestUrl, websiteDomain, configuredUrl, configuredPort);
+          if (activeResourceFetches >= MAX_CONCURRENT_RESOURCE_FETCHES) {
+            await new Promise<void>((resolve) => waitingResourceFetches.push(resolve));
+          }
+          activeResourceFetches += 1;
+          let response;
+          try {
+            response = await fetchSafeWebsiteResource(
+              requestUrl,
+              websiteDomain,
+              configuredPort,
+              BROWSER_REQUEST_TIMEOUT_MS,
+              () => false,
+            );
+          } finally {
+            activeResourceFetches -= 1;
+            waitingResourceFetches.shift()?.();
+          }
+          responseBytes += response.bodyBuffer.byteLength;
+          if (responseBytes > MAX_BROWSER_RESPONSE_BYTES) {
+            await route.abort('blockedbyclient');
+            return;
+          }
+          const headers: Record<string, string> = {};
+          if (response.contentType && /^[\w.+-]+\/[\w.+-]+(?:\s*;\s*[\w=.+-]+)*$/.test(response.contentType)) {
+            headers['content-type'] = response.contentType;
+          }
+          if (response.location) headers.location = response.location;
+          await route.fulfill({
+            status: response.status,
+            headers,
+            body: response.bodyBuffer,
+          });
         } catch {
-          logger.debug('Browser resource request was aborted after capture shutdown');
+          try {
+            await route.abort('blockedbyclient');
+          } catch {
+            logger.debug('Browser resource request was aborted after capture shutdown');
+          }
         }
-      }
-    });
-    await context.routeWebSocket('**/*', (socket) => {
-      socket.close({ code: 1000, reason: 'WebSocket access is disabled during capture' });
-    });
-    await context.addInitScript(() => {
-      Object.defineProperty(globalThis, 'RTCPeerConnection', { value: undefined });
-      Object.defineProperty(globalThis, 'webkitRTCPeerConnection', { value: undefined });
-      Object.defineProperty(globalThis, 'WebTransport', { value: undefined });
-      document.addEventListener('submit', (event) => {
-        event.preventDefault();
-        event.stopImmediatePropagation();
-      }, true);
-      Object.defineProperty(HTMLFormElement.prototype, 'submit', { value: () => undefined });
-      Object.defineProperty(HTMLFormElement.prototype, 'requestSubmit', { value: () => undefined });
-    });
-
-    const page = await context.newPage();
-    page.setDefaultNavigationTimeout(NAVIGATION_TIMEOUT_MS);
-    page.setDefaultTimeout(NAVIGATION_TIMEOUT_MS);
-    const navigation = await page.goto(target.toString(), {
-      waitUntil: 'domcontentloaded',
-      timeout: NAVIGATION_TIMEOUT_MS,
-    });
-    if (!navigation || navigation.status() < 200 || navigation.status() >= 300) {
-      throw new Error('The page did not return a successful response');
-    }
-    const finalUrl = validateBrowserTarget(
-      navigation.url(),
-      websiteDomain,
-      configuredUrl,
-      configuredPort,
-    ).toString();
-    try {
-      await page.waitForLoadState('networkidle', { timeout: 4_000 });
+      });
+      await context.routeWebSocket('**/*', (socket) => {
+        socket.close({ code: 1000, reason: 'WebSocket access is disabled during capture' });
+      });
+      await context.addInitScript(() => {
+        Object.defineProperty(globalThis, 'RTCPeerConnection', { value: undefined });
+        Object.defineProperty(globalThis, 'webkitRTCPeerConnection', { value: undefined });
+        Object.defineProperty(globalThis, 'WebTransport', { value: undefined });
+        document.addEventListener('submit', (event) => {
+          event.preventDefault();
+          event.stopImmediatePropagation();
+        }, true);
+        Object.defineProperty(HTMLFormElement.prototype, 'submit', { value: () => undefined });
+        Object.defineProperty(HTMLFormElement.prototype, 'requestSubmit', { value: () => undefined });
+      });
+      page = await context.newPage();
+      page.setDefaultNavigationTimeout(NAVIGATION_TIMEOUT_MS);
+      page.setDefaultTimeout(NAVIGATION_TIMEOUT_MS);
     } catch (error) {
-      if (!(error instanceof Error && error.name === 'TimeoutError')) throw error;
+      throw new PageScreenshotFailure('BROWSER_LAUNCH_FAILED', error);
     }
 
-    const dimensions = await page.evaluate(() => ({
-      width: document.documentElement.scrollWidth,
-      height: document.documentElement.scrollHeight,
-    }));
-    const fullPage = dimensions.width <= VIEWPORT.width && dimensions.height <= MAX_PAGE_HEIGHT;
-    const screenshot = await page.screenshot({
-      type: 'jpeg',
-      quality: 75,
-      fullPage,
-      timeout: SCREENSHOT_TIMEOUT_MS,
-    });
-    if (screenshot.byteLength > MAX_SCREENSHOT_BYTES) {
-      throw new Error('The screenshot exceeded the file size limit');
+    let navigationStatus: number;
+    let finalUrl: string;
+    try {
+      const navigation = await page.goto(target.toString(), {
+        waitUntil: 'domcontentloaded',
+        timeout: NAVIGATION_TIMEOUT_MS,
+      });
+      if (!navigation || navigation.status() < 200 || navigation.status() >= 300) {
+        throw new Error('Page navigation returned an unsuccessful status');
+      }
+      navigationStatus = navigation.status();
+      finalUrl = validateBrowserTarget(
+        navigation.url(),
+        websiteDomain,
+        configuredUrl,
+        configuredPort,
+      ).toString();
+      try {
+        await page.waitForLoadState('networkidle', { timeout: 4_000 });
+      } catch (error) {
+        if (!(error instanceof Error && error.name === 'TimeoutError')) throw error;
+      }
+    } catch (error) {
+      throw new PageScreenshotFailure('NAVIGATION_FAILED', error);
     }
-    const title = (await page.title()).trim();
-    return {
-      content: screenshot,
-      width: VIEWPORT.width,
-      height: fullPage ? Math.max(1, dimensions.height) : VIEWPORT.height,
-      httpStatus: navigation.status(),
-      finalUrl,
-      ...(title ? { title } : {}),
-    };
+
+    try {
+      const dimensions = await page.evaluate(() => ({
+        width: document.documentElement.scrollWidth,
+        height: document.documentElement.scrollHeight,
+      }));
+      const fullPage = dimensions.width <= VIEWPORT.width && dimensions.height <= MAX_PAGE_HEIGHT;
+      const screenshot = await page.screenshot({
+        type: 'jpeg',
+        quality: 75,
+        fullPage,
+        timeout: SCREENSHOT_TIMEOUT_MS,
+      });
+      if (screenshot.byteLength > MAX_SCREENSHOT_BYTES) {
+        throw new Error('Screenshot exceeded the configured size limit');
+      }
+      const title = (await page.title()).trim();
+      return {
+        content: screenshot,
+        width: VIEWPORT.width,
+        height: fullPage ? Math.max(1, dimensions.height) : VIEWPORT.height,
+        httpStatus: navigationStatus,
+        finalUrl,
+        ...(title ? { title } : {}),
+      };
+    } catch (error) {
+      throw new PageScreenshotFailure('SCREENSHOT_GENERATION_FAILED', error);
+    }
+  } catch (error) {
+    hasPrimaryError = true;
+    throw error;
   } finally {
-    await context?.close();
-    await browser.close();
+    let cleanupError: unknown;
+    try {
+      await context?.close();
+    } catch (error) {
+      cleanupError = error;
+    }
+    try {
+      await browser.close();
+    } catch (error) {
+      cleanupError ??= error;
+    }
+    if (cleanupError) {
+      if (hasPrimaryError) {
+        logger.warn({
+          screenshotId,
+          failureCode: 'CAPTURE_FAILED',
+          ...safeErrorDiagnostics(cleanupError),
+        }, 'Browser cleanup also failed after the capture error');
+      } else {
+        throw new PageScreenshotFailure('CAPTURE_FAILED', cleanupError);
+      }
+    }
   }
 }
 
@@ -594,6 +761,9 @@ async function acquireWorkerLease(lockToken: string): Promise<boolean> {
 }
 
 function toMetadata(screenshot: PageScreenshot & { _id: Types.ObjectId }): PageScreenshotMetadata {
+  const failureCode = screenshot.failureCode
+    ? sanitizeFailureCode(screenshot.failureCode)
+    : undefined;
   return {
     id: screenshot._id.toString(),
     canonicalPageKey: screenshot.canonicalPageKey,
@@ -605,9 +775,106 @@ function toMetadata(screenshot: PageScreenshot & { _id: Types.ObjectId }): PageS
       ? { dimensions: { width: screenshot.screenshotWidth, height: screenshot.screenshotHeight } }
       : {}),
     ...(screenshot.snapshotId ? { snapshotId: screenshot.snapshotId } : {}),
-    ...(screenshot.failureCode ? { failureCode: screenshot.failureCode } : {}),
-    ...(screenshot.failureMessage ? { failureMessage: screenshot.failureMessage } : {}),
+    ...(failureCode ? { failureCode, failureMessage: FAILURE_MESSAGES[failureCode] } : {}),
   };
+}
+
+function toFailureMetadata(
+  screenshot: PageScreenshot & { _id: Types.ObjectId },
+): NonNullable<PageScreenshotInventory['latestAttempt']> {
+  const failureCode = sanitizeFailureCode(screenshot.failureCode);
+  return {
+    status: 'failed',
+    failureCode,
+    failureMessage: FAILURE_MESSAGES[failureCode],
+    createdAt: screenshot.createdAt.toISOString(),
+  };
+}
+
+function asScreenshotFailure(error: unknown): PageScreenshotFailure {
+  return error instanceof PageScreenshotFailure
+    ? error
+    : new PageScreenshotFailure('CAPTURE_FAILED', error);
+}
+
+function logScreenshotFailure(
+  screenshotId: string,
+  failure: PageScreenshotFailure,
+  metadataError?: unknown,
+): void {
+  const original = safeErrorDiagnostics(failure.originalError);
+  const fields = {
+    screenshotId,
+    failureCode: failure.code,
+    errorName: original.errorName,
+    ...(original.providerErrorCode ? { providerErrorCode: original.providerErrorCode } : {}),
+    ...(original.providerHttpStatus ? { providerHttpStatus: original.providerHttpStatus } : {}),
+  };
+
+  if (metadataError !== undefined) {
+    const metadata = safeErrorDiagnostics(metadataError);
+    logger.error(
+      {
+        ...fields,
+        metadataFailureCode: 'METADATA_PERSISTENCE_FAILED',
+        metadataErrorName: metadata.errorName,
+        ...(metadata.providerErrorCode
+          ? { metadataProviderErrorCode: metadata.providerErrorCode }
+          : {}),
+        ...(metadata.providerHttpStatus
+          ? { metadataProviderHttpStatus: metadata.providerHttpStatus }
+          : {}),
+      },
+      'Screenshot failed and failure metadata could not be persisted',
+    );
+    return;
+  }
+
+  logger.warn(fields, 'Page screenshot capture failed');
+}
+
+function safeErrorDiagnostics(error: unknown): {
+  errorName: string;
+  providerErrorCode?: string;
+  providerHttpStatus?: number;
+} {
+  const rawName = readErrorProperty(error, 'name');
+  const errorName = typeof rawName === 'string' && SAFE_ERROR_NAMES.has(rawName)
+    ? rawName
+    : 'Error';
+  const rawProviderCode = [
+    readErrorProperty(error, 'Code'),
+    readErrorProperty(error, 'code'),
+    rawName,
+  ].find((candidate): candidate is string =>
+    typeof candidate === 'string' && SAFE_PROVIDER_CODES.has(candidate));
+  const metadata = readErrorProperty(error, '$metadata');
+  const rawHttpStatus = readErrorProperty(metadata, 'httpStatusCode');
+  const providerHttpStatus = typeof rawHttpStatus === 'number' &&
+    Number.isInteger(rawHttpStatus) &&
+    rawHttpStatus >= 400 &&
+    rawHttpStatus <= 599
+    ? rawHttpStatus
+    : undefined;
+
+  return {
+    errorName,
+    ...(rawProviderCode ? { providerErrorCode: rawProviderCode } : {}),
+    ...(providerHttpStatus ? { providerHttpStatus } : {}),
+  };
+}
+
+function readErrorProperty(error: unknown, property: string): unknown {
+  if (typeof error !== 'object' || error === null || !(property in error)) return undefined;
+  return Reflect.get(error, property) as unknown;
+}
+
+function sanitizeFailureCode(value?: string): PageScreenshotFailureCode {
+  return value && isPageScreenshotFailureCode(value) ? value : 'CAPTURE_FAILED';
+}
+
+function isPageScreenshotFailureCode(value: string): value is PageScreenshotFailureCode {
+  return Object.hasOwn(FAILURE_MESSAGES, value);
 }
 
 function isDuplicateKeyError(error: unknown): boolean {
