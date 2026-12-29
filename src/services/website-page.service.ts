@@ -69,6 +69,84 @@ export interface WebsitePageDiscoveryInfo {
   warnings: string[];
 }
 
+type DiscoveryMetadata = {
+  sourceUrl: string;
+  sourcePath: string;
+  sourceTitle?: string;
+  sourceCanonicalUrl?: string;
+  sourceDescription?: string;
+  sourceH1?: string;
+  pages: Array<{ url: string }>;
+};
+
+export async function recordDiscoveredPageLinks(
+  website: Pick<Website, 'url' | 'domain'> & { _id: Types.ObjectId },
+  input: TrackEventInput,
+  receivedAt: Date,
+): Promise<void> {
+  if (input.eventName !== 'page_discovery' || !input.metadata) return;
+  const metadata = input.metadata as DiscoveryMetadata;
+  const sourceCanonical = canonicalizeWebsitePageUrl(website, metadata.sourceUrl);
+  if (sourceCanonical) {
+    await WebsitePageModel.updateOne(
+      { websiteId: website._id, canonicalPageKey: sourceCanonical.canonicalPageKey },
+      {
+        $setOnInsert: {
+          websiteId: website._id,
+          canonicalPageKey: sourceCanonical.canonicalPageKey,
+          canonicalUrl: sourceCanonical.canonicalUrl,
+          canonicalPath: sourceCanonical.canonicalPath,
+          firstDiscoveredAt: receivedAt,
+          status: 'unverified',
+        },
+        $set: {
+          lastDiscoveredAt: receivedAt,
+          ...(metadata.sourceTitle ? { title: metadata.sourceTitle } : {}),
+          ...(metadata.sourceDescription ? { metaDescription: metadata.sourceDescription } : {}),
+          ...(metadata.sourceH1 ? { primaryH1: metadata.sourceH1 } : {}),
+          lastObservedUrl: sourceCanonical.observedUrl,
+        },
+        $addToSet: {
+          discoverySources: 'tracking',
+          observedUrlVariants: sourceCanonical.observedUrl,
+        },
+      },
+      { upsert: true, runValidators: true },
+    );
+  }
+
+  const uniqueUrls = new Set<string>();
+  for (const page of metadata.pages) {
+    const canonical = canonicalizeWebsitePageUrl(website, page.url);
+    if (!canonical) continue;
+    if (uniqueUrls.has(canonical.canonicalPageKey)) continue;
+    uniqueUrls.add(canonical.canonicalPageKey);
+
+    await WebsitePageModel.updateOne(
+      { websiteId: website._id, canonicalPageKey: canonical.canonicalPageKey },
+      {
+        $setOnInsert: {
+          websiteId: website._id,
+          canonicalPageKey: canonical.canonicalPageKey,
+          canonicalUrl: canonical.canonicalUrl,
+          canonicalPath: canonical.canonicalPath,
+          firstDiscoveredAt: receivedAt,
+          status: 'unverified',
+        },
+        $set: {
+          lastDiscoveredAt: receivedAt,
+          lastObservedUrl: canonical.observedUrl,
+        },
+        $addToSet: {
+          discoverySources: 'tracking',
+          observedUrlVariants: canonical.observedUrl,
+        },
+      },
+      { upsert: true, runValidators: true },
+    );
+  }
+}
+
 export async function recordTrackedPageView(
   website: Pick<Website, 'url' | 'domain'> & { _id: Types.ObjectId },
   input: TrackEventInput,

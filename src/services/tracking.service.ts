@@ -7,6 +7,7 @@ import { randomUUID } from 'node:crypto';
 import { getAcquisitionData, hasAttribution } from '../utils/acquisition.utils.js';
 import { normalizeAudience } from '../utils/audience.utils.js';
 import { recordTrackedPageView } from './website-page.service.js';
+import { recordDiscoveredPageLinks } from './website-page.service.js';
 
 export async function trackEvent(input: TrackEventInput): Promise<void> {
   const website = await WebsiteModel.findOne({ trackingId: input.trackingId, status: 'ACTIVE' }).select('_id url domain');
@@ -47,6 +48,9 @@ export async function trackEvent(input: TrackEventInput): Promise<void> {
     if (input.eventName === 'page_view') {
       await recordTrackedPageView(website, input, timestamp, receivedAt);
     }
+    if (input.eventName === 'page_discovery') {
+      await recordDiscoveredPageLinks(website, input, receivedAt);
+    }
     return;
   }
 
@@ -59,6 +63,9 @@ export async function trackEvent(input: TrackEventInput): Promise<void> {
     await updateExistingSession(website._id.toString(), input, timestamp, acquisition);
     if (input.eventName === 'page_view') {
       await recordTrackedPageView(website, input, timestamp, receivedAt);
+    }
+    if (input.eventName === 'page_discovery') {
+      await recordDiscoveredPageLinks(website, input, receivedAt);
     }
     return;
   }
@@ -100,6 +107,9 @@ export async function trackEvent(input: TrackEventInput): Promise<void> {
 
   if (input.eventName === 'page_view') {
     await recordTrackedPageView(website, input, timestamp, receivedAt);
+  }
+  if (input.eventName === 'page_discovery') {
+    await recordDiscoveredPageLinks(website, input, receivedAt);
   }
 }
 

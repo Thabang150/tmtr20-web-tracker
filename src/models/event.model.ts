@@ -2,6 +2,7 @@ import { Model, Schema, Types, model } from 'mongoose';
 
 export const EVENT_NAMES = [
   'page_view',
+  'page_discovery',
   'session_start',
   'whatsapp_click',
   'phone_click',

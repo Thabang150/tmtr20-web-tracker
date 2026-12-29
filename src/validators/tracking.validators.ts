@@ -12,6 +12,20 @@ const clickMetadataSchema = z.object({
   targetId: z.string().trim().max(100).optional(),
 }).strict();
 
+const discoveredPageSchema = z.object({
+  url: z.string().trim().min(1).max(2048),
+}).strict();
+
+const pageDiscoveryMetadataSchema = z.object({
+  sourceUrl: z.string().trim().min(1).max(2048),
+  sourcePath: z.string().trim().min(1).max(2048),
+  sourceTitle: z.string().trim().max(500).optional(),
+  sourceCanonicalUrl: z.string().trim().max(2048).optional(),
+  sourceDescription: z.string().trim().max(1000).optional(),
+  sourceH1: z.string().trim().max(500).optional(),
+  pages: z.array(discoveredPageSchema).min(1).max(50),
+}).strict();
+
 export const trackEventSchema = z.object({
   eventId: z.string().trim().min(1).max(200).optional(),
   trackingId: z.string().trim().regex(/^tmtr_[a-f0-9]{32}$/),
@@ -39,10 +53,17 @@ export const trackEventSchema = z.object({
     .refine((value) => !value || Object.keys(value).length <= 20, 'Metadata cannot contain more than 20 keys')
     .refine((value) => !value || JSON.stringify(value).length <= 4096, 'Metadata cannot exceed 4KB'),
 }).superRefine((value, context) => {
-  if (value.eventName !== 'click') return;
-  const result = clickMetadataSchema.safeParse(value.metadata);
-  if (!result.success) {
-    context.addIssue({ code: z.ZodIssueCode.custom, path: ['metadata'], message: 'Click metadata is invalid' });
+  if (value.eventName === 'click') {
+    const result = clickMetadataSchema.safeParse(value.metadata);
+    if (!result.success) {
+      context.addIssue({ code: z.ZodIssueCode.custom, path: ['metadata'], message: 'Click metadata is invalid' });
+    }
+  }
+  if (value.eventName === 'page_discovery') {
+    const result = pageDiscoveryMetadataSchema.safeParse(value.metadata);
+    if (!result.success) {
+      context.addIssue({ code: z.ZodIssueCode.custom, path: ['metadata'], message: 'Page discovery metadata is invalid' });
+    }
   }
 });
 

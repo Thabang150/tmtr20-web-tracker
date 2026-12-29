@@ -54,6 +54,9 @@ app.get('/tracker.js', async (_request, response, next) => {
     const trackerPath = path.resolve(process.cwd(), 'public', 'tracker.js');
     const trackerSource = await readFile(trackerPath, 'utf8');
     response.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
+    response.setHeader('Cache-Control', 'public, max-age=0, must-revalidate, no-cache');
+    response.setHeader('Pragma', 'no-cache');
+    response.setHeader('Expires', '0');
     response.type('application/javascript').send(trackerSource.replaceAll('__TMTR20_TRACKING_API_URL__', env.TRACKING_API_URL));
   } catch (error) {
     next(error);

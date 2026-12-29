@@ -21,6 +21,10 @@
   const ENGAGEMENT_HEARTBEAT_MS = 15 * 1000;
   const RAGE_CLICK_WINDOW_MS = 1000;
   const RAGE_CLICK_COOLDOWN_MS = 3000;
+  const DISCOVERY_BATCH_SIZE = 50;
+  const DISCOVERY_SCAN_DELAY_MS = 1200;
+  const DISCOVERY_MAX_PENDING = 200;
+  const RESOURCE_PATH_PATTERN = /\.(?:avif|bmp|css|csv|docx?|eot|gif|ico|jpe?g|js|json|m4a|m4v|mp3|mp4|ogg|otf|pdf|png|pptx?|rar|svg|tiff?|txt|wav|webm|woff2?|xlsx?|xml|zip)(?:[?#]|$)/i;
 
   const scriptElement = document.currentScript || Array.from(document.querySelectorAll('script[data-site-id]')).at(-1);
   if (!scriptElement) {
@@ -285,6 +289,10 @@
   let previousPagePath;
   let scrollFrame = 0;
   let trackedScrollThresholds = new Set();
+  let discoveryScheduled = false;
+  let discoverySeenUrls = new Set();
+  let discoveryPendingUrls = [];
+  let discoveryObserver;
   let activeSince = document.visibilityState === 'hidden' ? null : Date.now();
   let engagementTimer;
   const startedForms = new Map();
@@ -309,10 +317,121 @@
     });
     previousPagePath = window.location.pathname;
     resetPageBehavior();
+    initializePageDiscovery();
+    observeDynamicDiscoveryLinks();
   }
 
   function resetPageBehavior() {
     trackedScrollThresholds = new Set();
+  }
+
+  function getPageDiscoveryMetadata() {
+    const canonicalElement = document.querySelector('link[rel="canonical"]');
+    const descriptionElement = document.querySelector('meta[name="description"], meta[property="og:description"]');
+    const h1Element = document.querySelector('h1');
+    let canonicalUrl;
+    try {
+      canonicalUrl = canonicalElement?.href ? new URL(canonicalElement.href, document.baseURI).toString() : undefined;
+    } catch (_error) {
+      canonicalUrl = undefined;
+    }
+    return {
+      sourceUrl: window.location.href,
+      sourcePath: window.location.pathname + window.location.search,
+      sourceTitle: document.title ? document.title.trim().slice(0, 500) : undefined,
+      sourceCanonicalUrl: canonicalUrl?.slice(0, 2048),
+      sourceDescription: descriptionElement?.getAttribute('content')?.trim().slice(0, 1000) || undefined,
+      sourceH1: h1Element?.textContent?.trim().replace(/\s+/g, ' ').slice(0, 500) || undefined,
+    };
+  }
+
+  function queuePageDiscovery(page) {
+    if (discoverySeenUrls.has(page)) return;
+    discoverySeenUrls.add(page);
+    discoveryPendingUrls.push(page);
+  }
+
+  function getInternalLinkUrl(link) {
+    if (!(link instanceof HTMLAnchorElement)) return null;
+    const href = link.getAttribute('href');
+    if (!href || href.trim().startsWith('#')) return null;
+    if (link.hasAttribute('download')) return null;
+    try {
+      const url = new URL(href, document.baseURI);
+      if (!['http:', 'https:'].includes(url.protocol) || url.hostname !== window.location.hostname) return null;
+      if (url.port !== window.location.port) return null;
+      if (url.hash) url.hash = '';
+      if (RESOURCE_PATH_PATTERN.test(url.pathname + url.search)) return null;
+      return url.toString();
+    } catch (_error) {
+      return null;
+    }
+  }
+
+  function scanDiscoveryRoots(roots) {
+    const list = Array.from(roots).slice(0, 500);
+    for (const root of list) {
+      if (!(root instanceof Element)) continue;
+      const links = root.matches('a[href]')
+        ? [root, ...root.querySelectorAll('a[href]')]
+        : root.querySelectorAll('a[href]');
+      for (const link of links) {
+        const url = getInternalLinkUrl(link);
+        if (url) queuePageDiscovery(url);
+        if (discoveryPendingUrls.length >= DISCOVERY_MAX_PENDING) break;
+      }
+      if (discoveryPendingUrls.length >= DISCOVERY_MAX_PENDING) break;
+    }
+  }
+
+  function schedulePageDiscovery() {
+    if (discoveryScheduled) return;
+    discoveryScheduled = true;
+    setTimeout(() => {
+      discoveryScheduled = false;
+      submitPageDiscoveryBatch();
+    }, DISCOVERY_SCAN_DELAY_MS);
+  }
+
+  function submitPageDiscoveryBatch() {
+    if (discoveryPendingUrls.length === 0) return;
+    const pages = discoveryPendingUrls.splice(0, DISCOVERY_BATCH_SIZE);
+    const metadata = getPageDiscoveryMetadata();
+    track('page_discovery', {
+      pageUrl: window.location.href,
+      pagePath: window.location.pathname + window.location.search,
+      metadata: {
+        ...metadata,
+        pages: pages.map((url) => ({ url })),
+      },
+    });
+    if (discoveryPendingUrls.length > 0) schedulePageDiscovery();
+  }
+
+  function initializePageDiscovery() {
+    discoverySeenUrls = new Set();
+    discoveryPendingUrls = [];
+    scanDiscoveryRoots([document.documentElement]);
+    schedulePageDiscovery();
+  }
+
+  function observeDynamicDiscoveryLinks() {
+    if (discoveryObserver) discoveryObserver.disconnect();
+    discoveryObserver = new MutationObserver((mutations) => {
+      const roots = [];
+      for (const mutation of mutations) {
+        if (mutation.type !== 'childList') continue;
+        for (const node of mutation.addedNodes) {
+          if (node instanceof Element) roots.push(node);
+          if (roots.length >= 25) break;
+        }
+        if (roots.length >= 25) break;
+      }
+      if (roots.length === 0) return;
+      scanDiscoveryRoots(roots);
+      schedulePageDiscovery();
+    });
+    discoveryObserver.observe(document.documentElement, { childList: true, subtree: true });
   }
 
   function getScrollPercent() {

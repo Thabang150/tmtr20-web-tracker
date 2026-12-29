@@ -57,6 +57,47 @@ test('accepts normalized heatmap click metadata', () => {
   assert.equal(result.success, true);
 });
 
+test('accepts bounded page discovery metadata', () => {
+  const result = trackEventSchema.safeParse({
+    eventId: 'event_discovery_001',
+    trackingId: 'tmtr_0123456789abcdef0123456789abcdef',
+    visitorId: 'visitor_123',
+    sessionId: 'session_123',
+    eventName: 'page_discovery',
+    metadata: {
+      sourceUrl: 'https://example.com/pricing',
+      sourcePath: '/pricing',
+      sourceTitle: 'Pricing',
+      sourceCanonicalUrl: 'https://example.com/pricing',
+      sourceDescription: 'Pricing plans',
+      sourceH1: 'Pricing',
+      pages: [
+        { url: 'https://example.com/pricing/basic' },
+        { url: 'https://example.com/pricing/pro' },
+      ],
+    },
+  });
+
+  assert.equal(result.success, true);
+});
+
+test('rejects malformed page discovery payloads', () => {
+  const result = trackEventSchema.safeParse({
+    eventId: 'event_discovery_002',
+    trackingId: 'tmtr_0123456789abcdef0123456789abcdef',
+    visitorId: 'visitor_123',
+    sessionId: 'session_123',
+    eventName: 'page_discovery',
+    metadata: {
+      sourceUrl: 'https://example.com/',
+      sourcePath: '/',
+      pages: [{ url: '' }],
+    },
+  });
+
+  assert.equal(result.success, false);
+});
+
 test('rejects invalid heatmap click coordinates and unknown metadata', () => {
   const result = trackEventSchema.safeParse({
     eventId: 'event_click_002',
@@ -103,6 +144,9 @@ test('tracker source creates an event ID for every payload', async () => {
   assert.match(trackerSource, /track\('outbound_click'/);
   assert.match(trackerSource, /track\('click', \{ metadata: getHeatmapMetadata/);
   assert.match(trackerSource, /data-tmtr20-no-track/);
+  assert.match(trackerSource, /track\('page_discovery'/);
+  assert.match(trackerSource, /new MutationObserver/);
+  assert.match(trackerSource, /DISCOVERY_BATCH_SIZE/);
 });
 
 test('classifies paid search and normalizes the referral domain', () => {

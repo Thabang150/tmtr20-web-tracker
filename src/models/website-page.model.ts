@@ -19,6 +19,8 @@ export interface WebsitePage {
   canonicalUrl: string;
   canonicalPath: string;
   title?: string;
+  metaDescription?: string;
+  primaryH1?: string;
   firstDiscoveredAt: Date;
   lastDiscoveredAt: Date;
   lastTrackedAt?: Date;
@@ -42,6 +44,8 @@ const websitePageSchema = new Schema<WebsitePage, Model<WebsitePage>>(
     canonicalUrl: { type: String, required: true, trim: true, maxlength: 2048 },
     canonicalPath: { type: String, required: true, trim: true, maxlength: 2048 },
     title: { type: String, trim: true, maxlength: 500 },
+    metaDescription: { type: String, trim: true, maxlength: 1000 },
+    primaryH1: { type: String, trim: true, maxlength: 500 },
     firstDiscoveredAt: { type: Date, required: true },
     lastDiscoveredAt: { type: Date, required: true },
     lastTrackedAt: { type: Date },
