@@ -81,10 +81,10 @@ All website routes require `Authorization: Bearer <accessToken>`:
 - `DELETE /api/websites/:id` archives an owned website rather than physically deleting it.
 - `GET /api/websites/:id/pages` lists the persistent page inventory. It requires `startDate` and `endDate` and supports `page` and `pageSize` pagination; page-view counts use that date range.
 - `GET /api/websites/:id/pages/:pageId` retrieves metadata for one inventory page.
-- `POST /api/websites/:id/pages/refresh` explicitly discovers pages from `/sitemap.xml` and sitemap indexes.
+- `POST /api/websites/:id/pages/refresh` queues an inventory discovery run and returns its current status.
 
 Website URLs must use `http` or `https`. URLs are normalized, domains are lowercased, and tracking IDs are generated server-side. The client cannot submit an `ownerId`.
-Page inventory is separate from date-limited top-page rankings. Each page uses a SHA-256 canonical key over its canonical URL. Valid tracked page views upsert active pages; sitemap-only discoveries remain unverified. Sitemap refresh validates each same-domain URL and redirect, resolves and pins public IP addresses, limits responses to 2 MiB, applies per-file and overall timeouts, and caps processing at 10 sitemap files and 5,000 page URLs. Refresh warnings are returned without marking pages missing or removed. Query strings are canonicalized and tracking or sensitive parameters are excluded from stored page identity.
+Page inventory is separate from date-limited top-page rankings. Website creation and first inventory access enqueue initial discovery; a MongoDB-backed status and the existing `node-cron` scheduler recover pending or stale runs. Discovery checks `/sitemap.xml` and sitemap indexes first. If fewer than 25 pages are found, the configured homepage is absent, or sitemap processing reports warnings, a bounded crawler supplements the inventory. The crawler honors robots.txt, follows same-domain links only, and caps traversal at 20 fetched pages, depth 3, 250 discovered URLs, 2 MiB per response, and 20 seconds. Sitemap-only and link-discovered pages remain unverified until a tracked page view or successful crawler request confirms access. Sitemap disappearance, crawler omissions, and temporary failures do not mark pages removed. Requests validate same-domain redirects, resolve and pin public IP addresses, and reject private/internal DNS answers. Query strings are canonicalized and tracking or sensitive parameters are excluded from stored page identity.
 
 Example create request:
 

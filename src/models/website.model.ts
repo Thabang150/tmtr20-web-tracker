@@ -3,6 +3,16 @@ import { HydratedDocument, Model, Schema, Types, model } from 'mongoose';
 export const WEBSITE_STATUSES = ['ACTIVE', 'PAUSED', 'ARCHIVED'] as const;
 export type WebsiteStatus = (typeof WEBSITE_STATUSES)[number];
 
+export const WEBSITE_PAGE_DISCOVERY_STATUSES = [
+  'not_started',
+  'pending',
+  'running',
+  'completed',
+  'partially_completed',
+  'failed',
+] as const;
+export type WebsitePageDiscoveryStatus = (typeof WEBSITE_PAGE_DISCOVERY_STATUSES)[number];
+
 export interface FunnelStep {
   key: string;
   name: string;
@@ -29,6 +39,15 @@ export interface Website {
   timezone: string;
   status: WebsiteStatus;
   funnels: Funnel[];
+  pageInventoryDiscoveryStatus: WebsitePageDiscoveryStatus;
+  pageInventoryDiscoveryStartedAt?: Date;
+  pageInventoryDiscoveryCompletedAt?: Date;
+  pageInventoryDiscoveryRunId?: string;
+  pageInventoryDiscoveryMessage?: string;
+  pageInventoryDiscoveryWarnings: string[];
+  pageInventoryDiscoveryPageCount: number;
+  pageInventorySitemapPageCount: number;
+  pageInventoryCrawlerPageCount: number;
   createdAt: Date;
   updatedAt: Date;
 }
@@ -45,6 +64,20 @@ const websiteSchema = new Schema<Website, Model<Website>>(
     timezone: { type: String, required: true, default: 'UTC' },
     status: { type: String, enum: WEBSITE_STATUSES, required: true, default: 'ACTIVE' },
     funnels: { type: Schema.Types.Mixed, default: [] },
+    pageInventoryDiscoveryStatus: {
+      type: String,
+      enum: WEBSITE_PAGE_DISCOVERY_STATUSES,
+      required: true,
+      default: 'not_started',
+    },
+    pageInventoryDiscoveryStartedAt: { type: Date },
+    pageInventoryDiscoveryCompletedAt: { type: Date },
+    pageInventoryDiscoveryRunId: { type: String, select: false },
+    pageInventoryDiscoveryMessage: { type: String, trim: true, maxlength: 500 },
+    pageInventoryDiscoveryWarnings: { type: [String], default: [] },
+    pageInventoryDiscoveryPageCount: { type: Number, min: 0, default: 0 },
+    pageInventorySitemapPageCount: { type: Number, min: 0, default: 0 },
+    pageInventoryCrawlerPageCount: { type: Number, min: 0, default: 0 },
   },
   { timestamps: true },
 );

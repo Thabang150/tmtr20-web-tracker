@@ -7,12 +7,17 @@ import { isWebsiteHostname } from './website-page-url.js';
 
 const REQUEST_TIMEOUT_MS = 5_000;
 const MAX_REDIRECTS = 4;
-const MAX_SITEMAP_BYTES = 2 * 1024 * 1024;
+const MAX_RESPONSE_BYTES = 2 * 1024 * 1024;
 
-export interface SitemapResponse {
+export interface SafeWebsiteResponse {
   status: number;
   location: string | null;
+  contentType: string | null;
   body: string;
+  finalUrl: string;
+  redirected: boolean;
+  redirectStatus?: number;
+  redirectDestination?: string;
 }
 
 export async function fetchSitemapDocument(
@@ -20,39 +25,77 @@ export async function fetchSitemapDocument(
   configuredDomain: string,
   configuredPort: string,
   timeoutMs = REQUEST_TIMEOUT_MS,
-): Promise<SitemapResponse> {
-  let url = validateSitemapUrl(value, configuredDomain, configuredPort);
+): Promise<Pick<SafeWebsiteResponse, 'status' | 'location' | 'body'>> {
+  const response = await fetchSafeWebsiteResource(
+    value,
+    configuredDomain,
+    configuredPort,
+    timeoutMs,
+  );
+  if (response.status < 200 || response.status >= 300) {
+    throw new Error(`Sitemap returned HTTP ${response.status}`);
+  }
+  return { status: response.status, location: response.location, body: response.body };
+}
+
+export async function fetchSafeWebsiteResource(
+  value: string,
+  configuredDomain: string,
+  configuredPort: string,
+  timeoutMs = REQUEST_TIMEOUT_MS,
+  shouldFollowRedirect?: (url: URL) => boolean,
+): Promise<SafeWebsiteResponse> {
+  let url = validateWebsiteUrl(value, configuredDomain, configuredPort);
   const visited = new Set<string>();
   const deadline = Date.now() + timeoutMs;
+  let redirected = false;
+  let redirectStatus: number | undefined;
+  let redirectDestination: string | undefined;
 
   for (let redirects = 0; redirects <= MAX_REDIRECTS; redirects += 1) {
-    if (visited.has(url.toString())) throw new Error('Sitemap redirect loop detected');
-    visited.add(url.toString());
+    if (visited.has(url.toString())) throw new Error('Website redirect loop detected');
+    const currentUrl = url.toString();
+    visited.add(currentUrl);
 
-    if (Date.now() >= deadline) throw new Error('Sitemap request timed out');
+    if (Date.now() >= deadline) throw new Error('Website request timed out');
     const response = await requestPinned(url, deadline);
     if ([301, 302, 303, 307, 308].includes(response.status)) {
       if (!response.location || redirects === MAX_REDIRECTS) {
-        throw new Error('Sitemap redirect limit exceeded');
+        throw new Error('Website redirect limit exceeded');
       }
       const nextUrl = new URL(response.location, url);
       if (url.protocol === 'https:' && nextUrl.protocol !== 'https:') {
-        throw new Error('Sitemap redirects cannot downgrade HTTPS');
+        throw new Error('Website redirects cannot downgrade HTTPS');
       }
-      url = validateSitemapUrl(nextUrl.toString(), configuredDomain, configuredPort);
+      url = validateWebsiteUrl(nextUrl.toString(), configuredDomain, configuredPort);
+      redirected = true;
+      redirectStatus ??= response.status;
+      redirectDestination = url.toString();
+      if (shouldFollowRedirect && !shouldFollowRedirect(url)) {
+        return {
+          ...response,
+          finalUrl: currentUrl,
+          redirected,
+          redirectStatus,
+          redirectDestination,
+        };
+      }
       continue;
     }
 
-    if (response.status < 200 || response.status >= 300) {
-      throw new Error(`Sitemap returned HTTP ${response.status}`);
-    }
-    return response;
+    return {
+      ...response,
+      finalUrl: url.toString(),
+      redirected,
+      ...(redirectStatus ? { redirectStatus } : {}),
+      ...(redirectDestination ? { redirectDestination: url.toString() } : {}),
+    };
   }
 
-  throw new Error('Sitemap redirect limit exceeded');
+  throw new Error('Website redirect limit exceeded');
 }
 
-export function validateSitemapUrl(value: string, configuredDomain: string, configuredPort: string): URL {
+export function validateWebsiteUrl(value: string, configuredDomain: string, configuredPort: string): URL {
   const url = new URL(value);
   const targetPort = url.port || (url.protocol === 'https:' ? '443' : '80');
   if (
@@ -64,10 +107,12 @@ export function validateSitemapUrl(value: string, configuredDomain: string, conf
     !isWebsiteHostname(url.hostname, configuredDomain) ||
     targetPort !== (configuredPort || (url.protocol === 'https:' ? '443' : '80'))
   ) {
-    throw new Error('Sitemap URL is not allowed');
+    throw new Error('Website URL is not allowed');
   }
   return url;
 }
+
+export const validateSitemapUrl = validateWebsiteUrl;
 
 export function isPrivateAddress(address: string): boolean {
   const family = net.isIP(address);
@@ -113,7 +158,14 @@ export function isPrivateAddress(address: string): boolean {
     firstWord === 0x2002;
 }
 
-async function requestPinned(url: URL, deadline: number): Promise<SitemapResponse> {
+interface PinnedResponse {
+  status: number;
+  location: string | null;
+  contentType: string | null;
+  body: string;
+}
+
+async function requestPinned(url: URL, deadline: number): Promise<PinnedResponse> {
   const hostname = url.hostname.replace(/^\[|\]$/g, '').replace(/\.$/, '');
   const family = net.isIP(hostname);
   const addresses = family
@@ -121,7 +173,7 @@ async function requestPinned(url: URL, deadline: number): Promise<SitemapRespons
     : await lookupWithTimeout(hostname, Math.max(1, deadline - Date.now()));
 
   if (!addresses.length || addresses.some(({ address }) => isPrivateAddress(address))) {
-    throw new Error('Sitemap host did not resolve exclusively to public addresses');
+    throw new Error('Website host did not resolve exclusively to public addresses');
   }
 
   const address = addresses[0];
@@ -130,15 +182,18 @@ async function requestPinned(url: URL, deadline: number): Promise<SitemapRespons
     const handleResponse = (response: http.IncomingMessage) => {
       const status = response.statusCode ?? 0;
       const location = typeof response.headers.location === 'string' ? response.headers.location : null;
+      const contentType = typeof response.headers['content-type'] === 'string'
+        ? response.headers['content-type']
+        : null;
       if ([301, 302, 303, 307, 308].includes(status)) {
         response.destroy();
-        finish(null, { status, location, body: '' });
+        finish(null, { status, location, contentType, body: '' });
         return;
       }
 
       const declaredLength = Number(response.headers['content-length'] ?? 0);
-      if (declaredLength > MAX_SITEMAP_BYTES) {
-        request.destroy(new Error('Sitemap exceeded the response-size limit'));
+      if (declaredLength > MAX_RESPONSE_BYTES) {
+        request.destroy(new Error('Website response exceeded the response-size limit'));
         return;
       }
 
@@ -147,8 +202,8 @@ async function requestPinned(url: URL, deadline: number): Promise<SitemapRespons
       response.on('data', (chunk: Buffer | string) => {
         const data = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
         bytes += data.byteLength;
-        if (bytes > MAX_SITEMAP_BYTES) {
-          request.destroy(new Error('Sitemap exceeded the response-size limit'));
+        if (bytes > MAX_RESPONSE_BYTES) {
+          request.destroy(new Error('Website response exceeded the response-size limit'));
           return;
         }
         chunks.push(data);
@@ -156,6 +211,7 @@ async function requestPinned(url: URL, deadline: number): Promise<SitemapRespons
       response.on('end', () => finish(null, {
         status,
         location,
+        contentType,
         body: Buffer.concat(chunks).toString('utf8'),
       }));
       response.on('error', (error) => finish(error));
@@ -168,9 +224,9 @@ async function requestPinned(url: URL, deadline: number): Promise<SitemapRespons
       method: 'GET',
       headers: {
         host: url.host,
-        accept: 'application/xml,text/xml;q=0.9,*/*;q=0.1',
+        accept: 'text/html,application/xhtml+xml,application/xml,text/xml;q=0.9,*/*;q=0.1',
         'accept-encoding': 'identity',
-        'user-agent': 'TMTR20-Website-Inventory/1.0',
+        'user-agent': 'TMTR20-Website-Inventory',
       },
       ...(url.protocol === 'https:'
         ? {
@@ -184,21 +240,21 @@ async function requestPinned(url: URL, deadline: number): Promise<SitemapRespons
       ? https.request(requestOptions, handleResponse)
       : http.request(requestOptions, handleResponse);
 
-    request.setTimeout(REQUEST_TIMEOUT_MS, () => request.destroy(new Error('Sitemap request timed out')));
+    request.setTimeout(REQUEST_TIMEOUT_MS, () => request.destroy(new Error('Website request timed out')));
     const deadlineTimer = setTimeout(
-      () => request.destroy(new Error('Sitemap request timed out')),
+      () => request.destroy(new Error('Website request timed out')),
       Math.max(1, deadline - Date.now()),
     );
     request.on('close', () => clearTimeout(deadlineTimer));
     request.on('error', (error) => finish(error));
     request.end();
 
-    function finish(error: Error | null, response?: SitemapResponse) {
+    function finish(error: Error | null, response?: PinnedResponse) {
       if (settled) return;
       settled = true;
       if (error) reject(error);
       else if (response) resolve(response);
-      else reject(new Error('Sitemap request returned no response'));
+      else reject(new Error('Website request returned no response'));
     }
   });
 }
@@ -208,7 +264,7 @@ function lookupWithTimeout(
   timeoutMs: number,
 ): Promise<Array<{ address: string; family: number }>> {
   return new Promise((resolve, reject) => {
-    const timeout = setTimeout(() => reject(new Error('Sitemap DNS lookup timed out')), timeoutMs);
+    const timeout = setTimeout(() => reject(new Error('Website DNS lookup timed out')), timeoutMs);
     dns.lookup(hostname, { all: true, verbatim: true }).then(
       (addresses) => {
         clearTimeout(timeout);

@@ -1,4 +1,6 @@
+import { randomUUID } from 'node:crypto';
 import { Types } from 'mongoose';
+import { logger } from '../config/logger.js';
 import { AppError } from '../middleware/error-handler.js';
 import { EventModel } from '../models/event.model.js';
 import {
@@ -6,11 +8,16 @@ import {
   type WebsitePage,
   type WebsitePageDiscoverySource,
 } from '../models/website-page.model.js';
-import { WebsiteModel, type Website } from '../models/website.model.js';
+import {
+  WebsiteModel,
+  type Website,
+  type WebsitePageDiscoveryStatus,
+} from '../models/website.model.js';
 import type { TrackEventInput } from '../validators/tracking.validators.js';
 import { fetchSitemapDocument, validateSitemapUrl } from '../utils/safe-sitemap-fetch.js';
 import { canonicalizeWebsitePageUrl } from '../utils/website-page-url.js';
 import { assertWebsiteAccess } from './analytics.service.js';
+import { crawlWebsitePageInventory } from './website-page-crawler.service.js';
 
 const DEFAULT_PAGE_SIZE = 100;
 const MAX_PAGE_SIZE = 250;
@@ -19,6 +26,9 @@ const MAX_SITEMAP_URLS = 5_000;
 const MAX_SITEMAP_DEPTH = 2;
 const MAX_WARNINGS = 20;
 const SITEMAP_REFRESH_TIMEOUT_MS = 30_000;
+const CRAWLER_REFRESH_TIMEOUT_MS = 20_000;
+const DISCOVERY_STALE_AFTER_MS = 120_000;
+const MIN_SITEMAP_PAGES_BEFORE_CRAWLER = 25;
 
 export interface WebsitePageListItem {
   id: string;
@@ -32,6 +42,7 @@ export interface WebsitePageListItem {
   lastDiscoveredAt: string;
   lastTrackedAt?: string;
   lastSitemapLastModAt?: string;
+  lastCheckedAt?: string;
   discoverySources: WebsitePageDiscoverySource[];
   status: WebsitePage['status'];
   lastVerifiedAt?: string;
@@ -43,6 +54,18 @@ export interface WebsitePageInventory {
   pages: WebsitePageListItem[];
   pagination: { page: number; pageSize: number; total: number };
   period: { startDate: string; endDate: string };
+  discovery: WebsitePageDiscoveryInfo;
+}
+
+export interface WebsitePageDiscoveryInfo {
+  status: WebsitePageDiscoveryStatus;
+  pageCount: number;
+  sitemapPagesFound: number;
+  crawlerPagesFound: number;
+  startedAt?: string;
+  completedAt?: string;
+  message?: string;
+  warnings: string[];
 }
 
 export async function recordTrackedPageView(
@@ -92,8 +115,22 @@ export async function listWebsitePages(
   page = 1,
   pageSize = DEFAULT_PAGE_SIZE,
 ): Promise<WebsitePageInventory> {
+  await ensureInitialWebsitePageDiscovery(ownerId, websiteId);
   const ownedWebsiteId = await assertWebsiteAccess(ownerId, websiteId);
-  const website = await WebsiteModel.findById(ownedWebsiteId).select('url domain').lean();
+  const website = await WebsiteModel.findById(ownedWebsiteId)
+    .select([
+      'url',
+      'domain',
+      'pageInventoryDiscoveryStatus',
+      'pageInventoryDiscoveryStartedAt',
+      'pageInventoryDiscoveryCompletedAt',
+      'pageInventoryDiscoveryMessage',
+      'pageInventoryDiscoveryWarnings',
+      'pageInventoryDiscoveryPageCount',
+      'pageInventorySitemapPageCount',
+      'pageInventoryCrawlerPageCount',
+    ].join(' '))
+    .lean();
   if (!website) throw new AppError(404, 'WEBSITE_NOT_FOUND', 'Website not found');
 
   const safePage = Number.isInteger(page) && page > 0 ? page : 1;
@@ -141,10 +178,13 @@ export async function listWebsitePages(
     );
   }
 
+  const discovery = toDiscoveryInfo(website);
+  discovery.pageCount = total;
   return {
     pages: documents.map((document) => toListItem(document, pageViewsByKey.get(document.canonicalPageKey) ?? 0)),
     pagination: { page: safePage, pageSize: safePageSize, total },
     period: { startDate: range.start.toISOString(), endDate: range.end.toISOString() },
+    discovery,
   };
 }
 
@@ -169,6 +209,162 @@ export async function refreshWebsitePageInventory(ownerId: string, websiteId: st
     throw new AppError(409, 'WEBSITE_NOT_ACTIVE', 'Only active websites can refresh page inventory');
   }
 
+  if (website.pageInventoryDiscoveryStatus === 'running') {
+    return toDiscoveryInfo(website);
+  }
+
+  const queued = await WebsiteModel.findOneAndUpdate(
+    { _id: website._id, ownerId: website.ownerId, pageInventoryDiscoveryStatus: { $ne: 'running' } },
+    {
+      $set: {
+        pageInventoryDiscoveryStatus: 'pending',
+        pageInventoryDiscoveryMessage: 'Page discovery is queued.',
+        pageInventoryDiscoveryWarnings: [],
+        pageInventorySitemapPageCount: 0,
+        pageInventoryCrawlerPageCount: 0,
+      },
+      $unset: { pageInventoryDiscoveryCompletedAt: '' },
+    },
+    { new: true },
+  );
+  if (!queued) {
+    const current = await getOwnedWebsite(ownerId, websiteId);
+    return toDiscoveryInfo(current);
+  }
+
+  void processPendingWebsitePageDiscoveries();
+  return toDiscoveryInfo(queued);
+}
+
+export async function ensureInitialWebsitePageDiscovery(ownerId: string, websiteId: string): Promise<void> {
+  const website = await getOwnedWebsite(ownerId, websiteId);
+  if (website.status !== 'ACTIVE') return;
+  if (
+    website.pageInventoryDiscoveryStatus !== 'not_started' &&
+    website.pageInventoryDiscoveryStatus !== undefined
+  ) return;
+
+  await WebsiteModel.updateOne(
+    {
+      _id: website._id,
+      ownerId: website.ownerId,
+      $or: [
+        { pageInventoryDiscoveryStatus: 'not_started' },
+        { pageInventoryDiscoveryStatus: { $exists: false } },
+      ],
+    },
+    {
+      $set: {
+        pageInventoryDiscoveryStatus: 'pending',
+        pageInventoryDiscoveryMessage: 'Initial page discovery is queued.',
+      },
+    },
+  );
+  void processPendingWebsitePageDiscoveries();
+}
+
+let discoveryProcessorRunning = false;
+
+export async function processPendingWebsitePageDiscoveries(): Promise<void> {
+  if (discoveryProcessorRunning) return;
+  discoveryProcessorRunning = true;
+  try {
+    const now = new Date();
+    const runId = randomUUID();
+    const website = await WebsiteModel.findOneAndUpdate(
+      {
+        status: 'ACTIVE',
+        $or: [
+          { pageInventoryDiscoveryStatus: 'pending' },
+          {
+            pageInventoryDiscoveryStatus: 'running',
+            pageInventoryDiscoveryStartedAt: { $lt: new Date(now.getTime() - DISCOVERY_STALE_AFTER_MS) },
+          },
+        ],
+      },
+      {
+        $set: {
+          pageInventoryDiscoveryStatus: 'running',
+          pageInventoryDiscoveryStartedAt: now,
+          pageInventoryDiscoveryRunId: runId,
+          pageInventoryDiscoveryMessage: 'Sitemap and public-page discovery are running.',
+          pageInventoryDiscoveryWarnings: [],
+        },
+        $unset: { pageInventoryDiscoveryCompletedAt: '' },
+      },
+      { new: true, sort: { createdAt: 1 } },
+    );
+    if (!website) return;
+
+    try {
+      const sitemap = await discoverWebsitePagesFromSitemap(website);
+      const warnings = [...sitemap.warnings];
+      let crawler = { discoveredUrls: 0, verifiedPages: 0, warnings: [] as string[], completed: true };
+
+      if (
+        sitemap.discoveredUrls < MIN_SITEMAP_PAGES_BEFORE_CRAWLER ||
+        sitemap.warnings.length > 0 ||
+        !sitemap.includesHomepage
+      ) {
+        crawler = await crawlWebsitePageInventory(
+          website,
+          Date.now() + CRAWLER_REFRESH_TIMEOUT_MS,
+        );
+        warnings.push(...crawler.warnings);
+      }
+
+      const pageCount = await WebsitePageModel.countDocuments({ websiteId: website._id });
+      const boundedWarnings = warnings.slice(0, MAX_WARNINGS);
+      const runDiscoveredPages = sitemap.discoveredUrls + crawler.discoveredUrls;
+      const status: WebsitePageDiscoveryStatus = boundedWarnings.length === 0
+        ? 'completed'
+        : runDiscoveredPages > 0
+          ? 'partially_completed'
+          : 'failed';
+      const message = status === 'completed'
+        ? 'Page discovery completed.'
+        : status === 'partially_completed'
+          ? 'Page discovery completed with some limitations.'
+          : 'Page discovery could not find pages.';
+
+      await WebsiteModel.updateOne(
+        { _id: website._id, pageInventoryDiscoveryRunId: runId },
+        {
+          $set: {
+            pageInventoryDiscoveryStatus: status,
+            pageInventoryDiscoveryCompletedAt: new Date(),
+            pageInventoryDiscoveryMessage: message,
+            pageInventoryDiscoveryWarnings: boundedWarnings,
+            pageInventoryDiscoveryPageCount: pageCount,
+            pageInventorySitemapPageCount: sitemap.discoveredUrls,
+            pageInventoryCrawlerPageCount: crawler.discoveredUrls,
+          },
+          $unset: { pageInventoryDiscoveryRunId: '' },
+        },
+      );
+    } catch (error) {
+      logger.error({ err: error, websiteId: website._id.toString() }, 'Website page discovery failed');
+      await WebsiteModel.updateOne(
+        { _id: website._id, pageInventoryDiscoveryRunId: runId },
+        {
+          $set: {
+            pageInventoryDiscoveryStatus: 'failed',
+            pageInventoryDiscoveryCompletedAt: new Date(),
+            pageInventoryDiscoveryMessage: 'Page discovery failed. You can try refreshing the inventory.',
+            pageInventoryDiscoveryWarnings: ['An unexpected error interrupted page discovery.'],
+          },
+          $unset: { pageInventoryDiscoveryRunId: '' },
+        },
+      );
+    }
+  } catch (error) {
+    logger.error({ err: error }, 'Could not start website page discovery');
+  } finally {
+    discoveryProcessorRunning = false;
+  }
+}
+
+async function discoverWebsitePagesFromSitemap(website: Website & { _id: Types.ObjectId }) {
   const configuredUrl = new URL(website.url);
   configuredUrl.username = '';
   configuredUrl.password = '';
@@ -262,7 +458,6 @@ export async function refreshWebsitePageInventory(ownerId: string, websiteId: st
       : 'The sitemap file limit was reached.');
   }
 
-  let createdPages = 0;
   const discoveredAt = new Date();
   if (discovered.size > 0) {
     const operations = [...discovered.values()].map(({ canonical, lastModified }) => ({
@@ -275,7 +470,7 @@ export async function refreshWebsitePageInventory(ownerId: string, websiteId: st
             canonicalUrl: canonical.canonicalUrl,
             canonicalPath: canonical.canonicalPath,
             firstDiscoveredAt: discoveredAt,
-            status: 'unverified',
+            status: 'unverified' as const,
           },
           $set: { lastObservedUrl: canonical.observedUrl },
           $max: {
@@ -283,23 +478,21 @@ export async function refreshWebsitePageInventory(ownerId: string, websiteId: st
             ...(lastModified ? { lastSitemapLastModAt: lastModified } : {}),
           },
           $addToSet: {
-            discoverySources: 'sitemap',
+            discoverySources: 'sitemap' as const,
             observedUrlVariants: canonical.observedUrl,
           },
         },
         upsert: true,
       },
     }));
-    const result = await WebsitePageModel.bulkWrite(operations, { ordered: false });
-    createdPages = result.upsertedCount;
+    await WebsitePageModel.bulkWrite(operations, { ordered: false });
   }
 
+  const homepage = canonicalizeWebsitePageUrl(website, website.url);
   return {
     discoveredUrls: discovered.size,
-    createdPages,
-    sitemapsProcessed: processedSitemapCount,
+    includesHomepage: homepage ? discovered.has(homepage.canonicalPageKey) : false,
     warnings,
-    refreshedAt: discoveredAt.toISOString(),
   };
 }
 
@@ -308,6 +501,39 @@ async function getOwnedWebsite(ownerId: string, websiteId: string) {
   const website = await WebsiteModel.findById(ownedWebsiteId);
   if (!website) throw new AppError(404, 'WEBSITE_NOT_FOUND', 'Website not found');
   return website;
+}
+
+function toDiscoveryInfo(
+  website: Partial<Pick<
+    Website,
+    | 'pageInventoryDiscoveryStatus'
+    | 'pageInventoryDiscoveryStartedAt'
+    | 'pageInventoryDiscoveryCompletedAt'
+    | 'pageInventoryDiscoveryMessage'
+    | 'pageInventoryDiscoveryWarnings'
+    | 'pageInventoryDiscoveryPageCount'
+    | 'pageInventorySitemapPageCount'
+    | 'pageInventoryCrawlerPageCount'
+  >>,
+): WebsitePageDiscoveryInfo {
+  return {
+    status: website.pageInventoryDiscoveryStatus ?? 'not_started',
+    pageCount: website.pageInventoryDiscoveryPageCount ?? 0,
+    sitemapPagesFound: website.pageInventorySitemapPageCount ?? 0,
+    crawlerPagesFound: website.pageInventoryCrawlerPageCount ?? 0,
+    ...(website.pageInventoryDiscoveryStartedAt
+      ? { startedAt: website.pageInventoryDiscoveryStartedAt.toISOString() }
+      : {}),
+    ...(website.pageInventoryDiscoveryCompletedAt
+      ? { completedAt: website.pageInventoryDiscoveryCompletedAt.toISOString() }
+      : {}),
+    ...(website.pageInventoryDiscoveryMessage
+      ? { message: website.pageInventoryDiscoveryMessage }
+      : {}),
+    warnings: Array.isArray(website.pageInventoryDiscoveryWarnings)
+      ? website.pageInventoryDiscoveryWarnings
+      : [],
+  };
 }
 
 function toListItem(page: WebsitePage & { _id: Types.ObjectId }, pageViews: number): WebsitePageListItem {
@@ -332,6 +558,7 @@ function toPageMetadata(
     lastDiscoveredAt: page.lastDiscoveredAt.toISOString(),
     ...(page.lastTrackedAt ? { lastTrackedAt: page.lastTrackedAt.toISOString() } : {}),
     ...(page.lastSitemapLastModAt ? { lastSitemapLastModAt: page.lastSitemapLastModAt.toISOString() } : {}),
+    ...(page.lastCheckedAt ? { lastCheckedAt: page.lastCheckedAt.toISOString() } : {}),
     discoverySources: page.discoverySources,
     status: page.status,
     ...(page.lastVerifiedAt ? { lastVerifiedAt: page.lastVerifiedAt.toISOString() } : {}),

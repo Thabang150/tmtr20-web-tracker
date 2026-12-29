@@ -3,6 +3,7 @@ import { Model, Schema, Types, model } from 'mongoose';
 export const WEBSITE_PAGE_STATUSES = [
   'active',
   'unverified',
+  'temporarily_unavailable',
   'missing',
   'redirected',
   'removed',
@@ -22,6 +23,7 @@ export interface WebsitePage {
   lastDiscoveredAt: Date;
   lastTrackedAt?: Date;
   lastSitemapLastModAt?: Date;
+  lastCheckedAt?: Date;
   discoverySources: WebsitePageDiscoverySource[];
   status: WebsitePageStatus;
   lastVerifiedAt?: Date;
@@ -44,6 +46,7 @@ const websitePageSchema = new Schema<WebsitePage, Model<WebsitePage>>(
     lastDiscoveredAt: { type: Date, required: true },
     lastTrackedAt: { type: Date },
     lastSitemapLastModAt: { type: Date },
+    lastCheckedAt: { type: Date },
     discoverySources: {
       type: [{ type: String, enum: WEBSITE_PAGE_DISCOVERY_SOURCES }],
       required: true,

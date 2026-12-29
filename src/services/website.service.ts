@@ -19,6 +19,8 @@ export async function createWebsite(ownerId: string, input: CreateWebsiteInput):
     trackingId,
     timezone: input.timezone,
     status: 'ACTIVE',
+    pageInventoryDiscoveryStatus: 'pending',
+    pageInventoryDiscoveryMessage: 'Initial page discovery is queued.',
   });
 }
 

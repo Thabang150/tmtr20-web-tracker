@@ -378,7 +378,7 @@ GET /api/websites/:id/pages/:pageId
 POST /api/websites/:id/pages/refresh
 ```
 
-The persistent page inventory is website-scoped and paginated. Inventory records include a stable SHA-256 canonical page key, readable path, status, discovery sources, timestamps, and page-view counts for the requested date range. The refresh action retrieves `/sitemap.xml` and any same-domain sitemap indexes; tracked page views also discover pages. Sitemap-only pages remain unverified, and sitemap disappearance does not mark pages removed.
+The persistent page inventory is website-scoped and paginated. Inventory records include a stable SHA-256 canonical page key, readable path, status, discovery sources, timestamps, and page-view counts for the requested date range. The list response includes a `discovery` object with `status` (`not_started`, `pending`, `running`, `completed`, `partially_completed`, or `failed`), page/source counts, timestamps, a message, and warnings. Website creation or first inventory access starts discovery asynchronously. The refresh action queues a new run; clients should use the list endpoint to poll status. Discovery checks `/sitemap.xml` and sitemap indexes, then uses a bounded robots-aware crawler when the sitemap is unavailable, incomplete, omits the configured homepage, or returns fewer than 25 pages. Tracked page views and successfully verified crawler pages are active; sitemap and link-only discoveries remain unverified. Sitemap disappearance and temporary fetch failures do not mark pages removed.
 
 ### Response sections
 

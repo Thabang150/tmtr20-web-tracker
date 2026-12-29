@@ -44,7 +44,7 @@ export const refresh: RequestHandler = async (request, response, next) => {
       requireUserId(request),
       getWebsiteId(request),
     );
-    response.json({ success: true, data, message: 'Website page inventory refresh completed' });
+    response.status(202).json({ success: true, data, message: 'Website page discovery requested' });
   } catch (error) {
     next(error);
   }

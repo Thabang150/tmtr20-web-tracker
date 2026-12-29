@@ -60,15 +60,15 @@ Authenticated users can:
 - Archive websites instead of physically deleting them
 
 Tracking events are associated with a website through its active tracking ID.
-The persistent `WebsitePage` inventory is website-scoped and separate from date-limited top-page analytics. Tracked page views create or update active records; explicit inventory refresh parses `/sitemap.xml` and sitemap indexes, adding sitemap-only pages as unverified. Sitemap disappearance and failed fetches do not mark existing pages missing or removed.
+The persistent `WebsitePage` inventory is website-scoped and separate from date-limited top-page analytics. Website creation and first inventory access enqueue asynchronous initial discovery. Sitemap indexes are processed first; when fewer than 25 pages are found, the configured homepage is absent, or sitemap processing reports warnings, a bounded crawler supplements discovery. Tracked page views create or update active records; sitemap and crawler link discoveries remain unverified until an accessible page is confirmed. Sitemap disappearance, crawler omissions, and temporary failures do not mark existing pages missing or removed.
 
 Authenticated page-inventory routes are:
 
 - `GET /api/websites/:id/pages` for a paginated inventory with date-range page-view counts
 - `GET /api/websites/:id/pages/:pageId` for page metadata
-- `POST /api/websites/:id/pages/refresh` to trigger bounded sitemap discovery
+- `POST /api/websites/:id/pages/refresh` to queue a discovery run; the response includes discovery status and counts
 
-Inventory URLs are canonicalized by website domain, normalized path, query ordering, and removal of common tracking and sensitive parameters. Sitemap fetches validate domain and redirects, pin requests to resolved public IPs, and enforce response, time, sitemap-file, and URL-count limits.
+Inventory URLs are canonicalized by website domain, normalized path, query ordering, and removal of common tracking and sensitive parameters. Sitemap and crawler requests validate same-domain redirects, pin connections to resolved public IPs, and reject private/internal DNS answers. Sitemap processing is capped at 10 files, 5,000 URLs, 2 MiB per response, and 30 seconds. Crawler processing respects robots.txt and is capped at 20 fetched pages, depth 3, 250 discovered URLs, 2 MiB per response, and 20 seconds. MongoDB discovery state is processed by the existing `node-cron` dependency, with pending and stale runs eligible for recovery.
 
 ## Analytics
 

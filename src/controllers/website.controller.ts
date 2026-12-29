@@ -1,6 +1,7 @@
 import type { RequestHandler } from 'express';
 import { AppError } from '../middleware/error-handler.js';
 import * as websiteService from '../services/website.service.js';
+import { processPendingWebsitePageDiscoveries } from '../services/website-page.service.js';
 import { createWebsiteSchema, updateWebsiteSchema } from '../validators/website.validators.js';
 
 export const create: RequestHandler = async (request, response, next) => {
@@ -12,6 +13,7 @@ export const create: RequestHandler = async (request, response, next) => {
     }
 
     const website = await websiteService.createWebsite(userId, input.data);
+    void processPendingWebsitePageDiscoveries();
     response.status(201).json({ success: true, data: website, message: 'Website created successfully' });
   } catch (error) {
     next(error);
