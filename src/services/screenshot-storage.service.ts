@@ -6,7 +6,7 @@ import {
 } from '@aws-sdk/client-s3';
 import { env } from '../config/env.js';
 
-const STORAGE_REQUEST_TIMEOUT_MS = 20_000;
+export const SCREENSHOT_STORAGE_REQUEST_TIMEOUT_MS = 20_000;
 const MAX_SCREENSHOT_BYTES = 8 * 1024 * 1024;
 let client: S3Client | undefined;
 
@@ -29,7 +29,7 @@ export async function storeScreenshot(key: string, content: Buffer): Promise<voi
       ContentType: 'image/jpeg',
       CacheControl: 'private, no-store',
     }),
-    { abortSignal: AbortSignal.timeout(STORAGE_REQUEST_TIMEOUT_MS) },
+    { abortSignal: AbortSignal.timeout(SCREENSHOT_STORAGE_REQUEST_TIMEOUT_MS) },
   );
 }
 
@@ -37,7 +37,7 @@ export async function readScreenshot(key: string): Promise<Buffer> {
   const storage = getStorage();
   const response = await storage.client.send(
     new GetObjectCommand({ Bucket: storage.bucket, Key: key }),
-    { abortSignal: AbortSignal.timeout(STORAGE_REQUEST_TIMEOUT_MS) },
+    { abortSignal: AbortSignal.timeout(SCREENSHOT_STORAGE_REQUEST_TIMEOUT_MS) },
   );
   if (!response.Body) throw new Error('Screenshot object is empty');
   if (response.ContentLength !== undefined && response.ContentLength > MAX_SCREENSHOT_BYTES) {
@@ -54,7 +54,7 @@ export async function deleteScreenshot(key: string): Promise<void> {
   const storage = getStorage();
   await storage.client.send(
     new DeleteObjectCommand({ Bucket: storage.bucket, Key: key }),
-    { abortSignal: AbortSignal.timeout(STORAGE_REQUEST_TIMEOUT_MS) },
+    { abortSignal: AbortSignal.timeout(SCREENSHOT_STORAGE_REQUEST_TIMEOUT_MS) },
   );
 }
 

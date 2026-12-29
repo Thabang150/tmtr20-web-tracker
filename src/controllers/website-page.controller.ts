@@ -77,6 +77,34 @@ export const recapture: RequestHandler = async (request, response, next) => {
   }
 };
 
+export const screenshotDiagnostic: RequestHandler = async (request, response, next) => {
+  try {
+    const mode = request.body?.mode;
+    if (mode !== 'viewport' && mode !== 'full_page') {
+      throw new AppError(400, 'VALIDATION_ERROR', 'mode must be viewport or full_page');
+    }
+    const result = await pageScreenshotService.diagnosePageScreenshot(
+      requireUserId(request),
+      getWebsiteId(request),
+      getPageId(request),
+      mode,
+    );
+    response
+      .set({
+        'Cache-Control': 'private, no-store',
+        'X-Content-Type-Options': 'nosniff',
+        'X-Screenshot-Diagnostic-Mode': result.mode,
+        'X-Screenshot-Width': String(result.width),
+        'X-Screenshot-Height': String(result.height),
+        'X-Screenshot-Bytes': String(result.bytes),
+      })
+      .type('image/jpeg')
+      .send(result.content);
+  } catch (error) {
+    next(error);
+  }
+};
+
 export const screenshotContent: RequestHandler = async (request, response, next) => {
   try {
     const content = await pageScreenshotService.getPageScreenshotContent(

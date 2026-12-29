@@ -19,6 +19,11 @@ websiteRouter.post(
   rateLimit({ windowMs: 15 * 60 * 1000, limit: 5, standardHeaders: true, legacyHeaders: false }),
   websitePageController.recapture,
 );
+websiteRouter.post(
+  '/:id/pages/:pageId/screenshots/diagnostic',
+  rateLimit({ windowMs: 15 * 60 * 1000, limit: 2, standardHeaders: true, legacyHeaders: false }),
+  websitePageController.screenshotDiagnostic,
+);
 websiteRouter.get(
   '/:id/pages/:pageId/screenshots/:screenshotId/content',
   websitePageController.screenshotContent,
