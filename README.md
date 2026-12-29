@@ -82,6 +82,9 @@ All website routes require `Authorization: Bearer <accessToken>`:
 - `GET /api/websites/:id/pages` lists the persistent page inventory. It requires `startDate` and `endDate` and supports `page` and `pageSize` pagination; page-view counts use that date range.
 - `GET /api/websites/:id/pages/:pageId` retrieves metadata for one inventory page.
 - `POST /api/websites/:id/pages/refresh` queues an inventory discovery run and returns its current status.
+- `GET /api/websites/:id/pages/:pageId/screenshots` lists recent screenshot versions and capture status.
+- `POST /api/websites/:id/pages/:pageId/screenshots` queues a capture or recapture.
+- `GET /api/websites/:id/pages/:pageId/screenshots/:screenshotId/content` streams a saved screenshot after ownership checks.
 
 Website URLs must use `http` or `https`. URLs are normalized, domains are lowercased, and tracking IDs are generated server-side. The client cannot submit an `ownerId`.
 Page inventory is separate from date-limited top-page rankings. Website creation and first inventory access enqueue initial discovery; a MongoDB-backed status and the existing `node-cron` scheduler recover pending or stale runs. Discovery checks `/sitemap.xml` and sitemap indexes first. If fewer than 25 pages are found, the configured homepage is absent, or sitemap processing reports warnings, a bounded crawler supplements the inventory. The crawler honors robots.txt, follows same-domain links only, and caps traversal at 20 fetched pages, depth 3, 250 discovered URLs, 2 MiB per response, and 20 seconds. Sitemap-only and link-discovered pages remain unverified until a tracked page view or successful crawler request confirms access. Sitemap disappearance, crawler omissions, and temporary failures do not mark pages removed. Requests validate same-domain redirects, resolve and pin public IP addresses, and reject private/internal DNS answers. Query strings are canonicalized and tracking or sensitive parameters are excluded from stored page identity.
@@ -129,8 +132,28 @@ The authenticated `GET /api/websites/:id/intelligence` endpoint connects acquisi
 
 The intelligence response also includes deterministic opportunities, problems, trends, anomalies, and recommendation IDs. These are evidence-based patterns with minimum sample thresholds, not causal or AI-generated conclusions.
 
-The `click` event stores only normalized, bucketable coordinates for heatmap aggregation. It excludes form controls and editable content, and the backend does not store screenshots, cursor paths, or session video. Behavior and heatmap aggregates are available through the authenticated `GET /api/websites/:id/behavior` endpoint.
+The `click` event stores only normalized, bucketable coordinates for heatmap aggregation. It excludes form controls and editable content and does not attach screenshot bytes, cursor paths, or session video. Page screenshot versions are captured independently as described below. Behavior and heatmap aggregates are available through the authenticated `GET /api/websites/:id/behavior` endpoint.
 Behavior click and scroll aggregates include canonical page keys so the dashboard can filter them against the persistent page inventory. Scroll results remain threshold-reach counts, not continuous scroll tracking.
+
+## Page screenshots
+
+Screenshot capture uses one fixed desktop profile (1440 × 1000 CSS pixels) and stores immutable JPEG versions in a private S3-compatible bucket. Full-page capture is used for pages up to 10,000 pixels tall; taller or horizontally overflowing pages use the viewport. Each version records its capture time, dimensions, viewport, version number, and image fingerprint. It does not store a full URL or expose an object-storage URL. The Behaviour page retrieves image bytes through the authenticated API and labels the selected capture time; screenshots are not yet associated with historical analytics periods.
+
+After inventory discovery, the backend queues at most ten pages without a prior capture. Newly tracked pages are also queued individually. Further pages can be captured from the Behaviour page. A single MongoDB-leased worker processes captures sequentially and retries one stale interrupted job. Capture is not required for website creation, tracking, or page discovery.
+Successful capture verifies the page as active, or records an in-domain redirect destination; a failed capture does not mark a page removed.
+
+Configure all four required storage values to enable capture:
+
+```env
+SCREENSHOT_S3_BUCKET=private-bucket-name
+SCREENSHOT_S3_REGION=us-east-1
+SCREENSHOT_S3_ACCESS_KEY_ID=server-side-access-key
+SCREENSHOT_S3_SECRET_ACCESS_KEY=server-side-secret-key
+```
+
+For S3-compatible providers, optionally set `SCREENSHOT_S3_ENDPOINT` and `SCREENSHOT_S3_FORCE_PATH_STYLE=true` as required by the provider. Keep the bucket private and enable the provider's public-access blocking; the application does not create public URLs. If storage is not configured, inventory and capture-status APIs remain available, but captures cannot be queued or displayed.
+
+Browser navigation and every HTTP(S) subresource are intercepted and fetched through the existing DNS-pinned public-IP validator. The browser is restricted to the configured website origin, redirects are checked individually, non-GET requests and form submissions are blocked, and WebSocket/WebRTC/WebTransport access is disabled. Request count, concurrent fetches, response bytes, navigation time, image dimensions, and screenshot file size are bounded. Pages are not logged in to or interacted with.
 
 ## Real website tracking script
 
@@ -296,7 +319,7 @@ This repository includes `render.yaml` for a Blueprint deployment and `Dockerfil
 
 1. Push this backend repository to GitHub.
 2. In Render, choose **New +** then **Blueprint** and select the repository.
-3. Render will use `render.yaml` to build with `npm ci && npm run build` and start with `npm start`.
+3. Render will build the Dockerfile selected by `render.yaml`; the runtime image supplies the matching Playwright Chromium build.
 4. Set the Blueprint's secret environment values:
 	 - `MONGODB_URI`: your MongoDB Atlas connection string.
 	 - `CORS_ORIGIN`: the exact frontend origin, such as `https://app.example.com`. Use comma-separated origins for more than one frontend.
@@ -305,6 +328,8 @@ This repository includes `render.yaml` for a Blueprint deployment and `Dockerfil
 	 - `FRONTEND_BASE_URL`: the public frontend origin used in password-reset links.
 	 - `RESEND_API_KEY`: a Resend API key (keep this secret).
 	 - `RESEND_FROM_EMAIL`: a sender address on a verified Resend domain.
+	 - `SCREENSHOT_S3_BUCKET`, `SCREENSHOT_S3_REGION`, `SCREENSHOT_S3_ACCESS_KEY_ID`, and `SCREENSHOT_S3_SECRET_ACCESS_KEY`: credentials and location for a private S3-compatible screenshot bucket.
+	 - `SCREENSHOT_S3_ENDPOINT` and `SCREENSHOT_S3_FORCE_PATH_STYLE`: optional provider-specific settings.
 5. In MongoDB Atlas, add Render's outbound access as allowed network access. For an initial deployment, `0.0.0.0/0` works technically but should be restricted when your hosting network policy allows it.
 6. Confirm the deployment health check at `https://<your-render-service>.onrender.com/health`.
 7. Confirm the tracker file at `https://<your-render-service>.onrender.com/tracker.js`.

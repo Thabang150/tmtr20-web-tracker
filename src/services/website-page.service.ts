@@ -18,6 +18,7 @@ import { fetchSitemapDocument, validateSitemapUrl } from '../utils/safe-sitemap-
 import { canonicalizeWebsitePageUrl } from '../utils/website-page-url.js';
 import { assertWebsiteAccess } from './analytics.service.js';
 import { crawlWebsitePageInventory } from './website-page-crawler.service.js';
+import { queueDiscoveredPageScreenshot, queueInitialPageScreenshots } from './page-screenshot.service.js';
 
 const DEFAULT_PAGE_SIZE = 100;
 const MAX_PAGE_SIZE = 250;
@@ -80,7 +81,7 @@ export async function recordTrackedPageView(
   const canonical = canonicalizeWebsitePageUrl(website, observedUrl);
   if (!canonical) return;
 
-  await WebsitePageModel.updateOne(
+  const updateResult = await WebsitePageModel.updateOne(
     { websiteId: website._id, canonicalPageKey: canonical.canonicalPageKey },
     {
       $setOnInsert: {
@@ -106,6 +107,15 @@ export async function recordTrackedPageView(
     },
     { upsert: true, runValidators: true },
   );
+  if (updateResult.upsertedCount > 0 && updateResult.upsertedId) {
+    void queueDiscoveredPageScreenshot(
+      website._id,
+      updateResult.upsertedId,
+      canonical.canonicalPageKey,
+    ).catch(() => {
+      logger.error({ websiteId: website._id.toString() }, 'Could not queue a tracked page screenshot');
+    });
+  }
 }
 
 export async function listWebsitePages(
@@ -356,6 +366,10 @@ export async function processPendingWebsitePageDiscoveries(): Promise<void> {
           $unset: { pageInventoryDiscoveryRunId: '' },
         },
       );
+    } finally {
+      void queueInitialPageScreenshots(website._id).catch(() => {
+        logger.error({ websiteId: website._id.toString() }, 'Could not queue initial page screenshots');
+      });
     }
   } catch (error) {
     logger.error({ err: error }, 'Could not start website page discovery');

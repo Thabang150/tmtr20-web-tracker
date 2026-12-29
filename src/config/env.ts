@@ -1,6 +1,11 @@
 import 'dotenv/config';
 import { z } from 'zod';
 
+const optionalString = z.preprocess(
+  (value) => (value === '' ? undefined : value),
+  z.string().trim().min(1).optional(),
+);
+
 const envSchema = z.object({
   NODE_ENV: z.enum(['development', 'test', 'production']).default('development'),
   PORT: z.coerce.number().int().positive().default(3000),
@@ -16,6 +21,30 @@ const envSchema = z.object({
   FRONTEND_BASE_URL: z.string().url().optional(),
   REPORT_SCHEDULER_ENABLED: z.enum(['true', 'false']).default('false').transform((value) => value === 'true'),
   REPORT_SCHEDULER_CRON: z.string().default('0 2 1 * *'),
+  SCREENSHOT_S3_BUCKET: optionalString,
+  SCREENSHOT_S3_REGION: optionalString,
+  SCREENSHOT_S3_ENDPOINT: z.preprocess(
+    (value) => (value === '' ? undefined : value),
+    z.string().url().optional(),
+  ),
+  SCREENSHOT_S3_ACCESS_KEY_ID: optionalString,
+  SCREENSHOT_S3_SECRET_ACCESS_KEY: optionalString,
+  SCREENSHOT_S3_FORCE_PATH_STYLE: z.enum(['true', 'false']).default('false').transform((value) => value === 'true'),
+}).superRefine((configuration, context) => {
+  const storageValues = [
+    configuration.SCREENSHOT_S3_BUCKET,
+    configuration.SCREENSHOT_S3_REGION,
+    configuration.SCREENSHOT_S3_ACCESS_KEY_ID,
+    configuration.SCREENSHOT_S3_SECRET_ACCESS_KEY,
+    configuration.SCREENSHOT_S3_ENDPOINT,
+  ];
+  if (storageValues.some(Boolean) && storageValues.some((value) => !value)) {
+    context.addIssue({
+      code: z.ZodIssueCode.custom,
+      message: 'Screenshot S3 bucket, region, access key and secret must be configured together',
+      path: ['SCREENSHOT_S3_BUCKET'],
+    });
+  }
 });
 
 const parsedEnv = envSchema.safeParse(process.env);

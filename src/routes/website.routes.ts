@@ -13,6 +13,16 @@ websiteRouter.get('/:id', websiteController.get);
 websiteRouter.patch('/:id', websiteController.update);
 websiteRouter.delete('/:id', websiteController.remove);
 websiteRouter.get('/:id/pages', websitePageController.list);
+websiteRouter.get('/:id/pages/:pageId/screenshots', websitePageController.listScreenshots);
+websiteRouter.post(
+  '/:id/pages/:pageId/screenshots',
+  rateLimit({ windowMs: 15 * 60 * 1000, limit: 5, standardHeaders: true, legacyHeaders: false }),
+  websitePageController.recapture,
+);
+websiteRouter.get(
+  '/:id/pages/:pageId/screenshots/:screenshotId/content',
+  websitePageController.screenshotContent,
+);
 websiteRouter.get('/:id/pages/:pageId', websitePageController.get);
 websiteRouter.post(
   '/:id/pages/refresh',

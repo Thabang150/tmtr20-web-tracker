@@ -1,11 +1,10 @@
 services:
   - type: web
     name: tmtr20-api
-    runtime: node
+    runtime: docker
+    dockerfilePath: ./Dockerfile
     plan: free
     region: oregon
-    buildCommand: npm ci && npm run build
-    startCommand: npm start
     healthCheckPath: /health
     autoDeploy: true
     envVars:
@@ -27,6 +26,18 @@ services:
         generateValue: true
       - key: REPORT_STORAGE_PATH
         value: storage/reports
+      - key: SCREENSHOT_S3_BUCKET
+        sync: false
+      - key: SCREENSHOT_S3_REGION
+        sync: false
+      - key: SCREENSHOT_S3_ACCESS_KEY_ID
+        sync: false
+      - key: SCREENSHOT_S3_SECRET_ACCESS_KEY
+        sync: false
+      - key: SCREENSHOT_S3_ENDPOINT
+        sync: false
+      - key: SCREENSHOT_S3_FORCE_PATH_STYLE
+        value: 'false'
       - key: RESEND_API_KEY
         sync: false
       - key: RESEND_FROM_EMAIL

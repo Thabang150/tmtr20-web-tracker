@@ -14,6 +14,7 @@ export interface SafeWebsiteResponse {
   location: string | null;
   contentType: string | null;
   body: string;
+  bodyBuffer: Buffer;
   finalUrl: string;
   redirected: boolean;
   redirectStatus?: number;
@@ -163,6 +164,7 @@ interface PinnedResponse {
   location: string | null;
   contentType: string | null;
   body: string;
+  bodyBuffer: Buffer;
 }
 
 async function requestPinned(url: URL, deadline: number): Promise<PinnedResponse> {
@@ -187,7 +189,7 @@ async function requestPinned(url: URL, deadline: number): Promise<PinnedResponse
         : null;
       if ([301, 302, 303, 307, 308].includes(status)) {
         response.destroy();
-        finish(null, { status, location, contentType, body: '' });
+        finish(null, { status, location, contentType, body: '', bodyBuffer: Buffer.alloc(0) });
         return;
       }
 
@@ -208,12 +210,16 @@ async function requestPinned(url: URL, deadline: number): Promise<PinnedResponse
         }
         chunks.push(data);
       });
-      response.on('end', () => finish(null, {
-        status,
-        location,
-        contentType,
-        body: Buffer.concat(chunks).toString('utf8'),
-      }));
+      response.on('end', () => {
+        const bodyBuffer = Buffer.concat(chunks);
+        finish(null, {
+          status,
+          location,
+          contentType,
+          body: bodyBuffer.toString('utf8'),
+          bodyBuffer,
+        });
+      });
       response.on('error', (error) => finish(error));
     };
     const requestOptions: https.RequestOptions = {

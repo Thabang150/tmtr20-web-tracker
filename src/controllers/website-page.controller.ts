@@ -1,6 +1,7 @@
 import type { RequestHandler } from 'express';
 import { AppError } from '../middleware/error-handler.js';
 import * as websitePageService from '../services/website-page.service.js';
+import * as pageScreenshotService from '../services/page-screenshot.service.js';
 import { analyticsDateRangeSchema, toUtcDateRange } from '../validators/analytics.validators.js';
 
 export const list: RequestHandler = async (request, response, next) => {
@@ -50,6 +51,52 @@ export const refresh: RequestHandler = async (request, response, next) => {
   }
 };
 
+export const listScreenshots: RequestHandler = async (request, response, next) => {
+  try {
+    const data = await pageScreenshotService.listPageScreenshots(
+      requireUserId(request),
+      getWebsiteId(request),
+      getPageId(request),
+    );
+    response.json({ success: true, data, message: 'Page screenshots retrieved successfully' });
+  } catch (error) {
+    next(error);
+  }
+};
+
+export const recapture: RequestHandler = async (request, response, next) => {
+  try {
+    const data = await pageScreenshotService.queuePageScreenshotCapture(
+      requireUserId(request),
+      getWebsiteId(request),
+      getPageId(request),
+    );
+    response.status(202).json({ success: true, data, message: 'Page screenshot capture requested' });
+  } catch (error) {
+    next(error);
+  }
+};
+
+export const screenshotContent: RequestHandler = async (request, response, next) => {
+  try {
+    const content = await pageScreenshotService.getPageScreenshotContent(
+      requireUserId(request),
+      getWebsiteId(request),
+      getPageId(request),
+      getScreenshotId(request),
+    );
+    response
+      .set({
+        'Cache-Control': 'private, no-store',
+        'X-Content-Type-Options': 'nosniff',
+      })
+      .type('image/jpeg')
+      .send(content);
+  } catch (error) {
+    next(error);
+  }
+};
+
 function requireUserId(request: Parameters<RequestHandler>[0]): string {
   if (!request.user) throw new AppError(401, 'UNAUTHENTICATED', 'Authentication is required');
   return request.user.id;
@@ -65,6 +112,12 @@ function getPageId(request: Parameters<RequestHandler>[0]): string {
   const pageId = request.params.pageId;
   if (typeof pageId !== 'string') throw new AppError(404, 'WEBSITE_PAGE_NOT_FOUND', 'Website page not found');
   return pageId;
+}
+
+function getScreenshotId(request: Parameters<RequestHandler>[0]): string {
+  const screenshotId = request.params.screenshotId;
+  if (typeof screenshotId !== 'string') throw new AppError(404, 'SCREENSHOT_NOT_FOUND', 'Screenshot not found');
+  return screenshotId;
 }
 
 function parsePositiveInteger(
