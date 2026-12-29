@@ -4,7 +4,11 @@ import { chromium, type Browser, type BrowserContext, type Page, type Route } fr
 import { env } from '../config/env.js';
 import { logger } from '../config/logger.js';
 import { AppError } from '../middleware/error-handler.js';
-import { PageScreenshotModel, type PageScreenshot } from '../models/page-screenshot.model.js';
+import {
+  PageScreenshotModel,
+  type PageScreenshot,
+  type PageScreenshotCaptureMode,
+} from '../models/page-screenshot.model.js';
 import { PageScreenshotWorkerLeaseModel } from '../models/page-screenshot-worker-lease.model.js';
 import { WebsitePageModel } from '../models/website-page.model.js';
 import { WebsiteModel } from '../models/website.model.js';
@@ -19,14 +23,15 @@ import {
 } from './screenshot-storage.service.js';
 
 const VIEWPORT = { width: 1440, height: 1000 };
-const MAX_PAGE_HEIGHT = 10_000;
+const MAX_PAGE_HEIGHT = 6_000;
 const MAX_SCREENSHOT_BYTES = 8 * 1024 * 1024;
 const MAX_BROWSER_REQUESTS = 100;
 const MAX_CONCURRENT_RESOURCE_FETCHES = 8;
 const MAX_BROWSER_RESPONSE_BYTES = 20 * 1024 * 1024;
 const BROWSER_REQUEST_TIMEOUT_MS = 5_000;
 const NAVIGATION_TIMEOUT_MS = 25_000;
-const SCREENSHOT_TIMEOUT_MS = 10_000;
+const FULL_PAGE_SCREENSHOT_TIMEOUT_MS = 15_000;
+const VIEWPORT_SCREENSHOT_TIMEOUT_MS = 8_000;
 const STALE_CAPTURE_AFTER_MS = 2 * 60 * 1000;
 const WORKER_LEASE_MS = 60 * 1000;
 const WORKER_LEASE_RENEW_MS = 15 * 1000;
@@ -112,6 +117,7 @@ export type PageScreenshotMetadata = {
   capturedAt?: string;
   viewport: { width: number; height: number };
   dimensions?: { width: number; height: number };
+  captureMode?: PageScreenshotCaptureMode;
   snapshotId?: string;
   failureCode?: string;
   failureMessage?: string;
@@ -388,6 +394,7 @@ async function executeCapture(capture: PageScreenshot & { _id: Types.ObjectId })
           capturedAt: new Date(),
           screenshotWidth: image.width,
           screenshotHeight: image.height,
+          captureMode: image.captureMode,
           snapshotId: createHash('sha256').update(image.content).digest('hex'),
         },
         $unset: { failureCode: '', failureMessage: '' },
@@ -471,6 +478,7 @@ async function capturePublicPage(
   height: number;
   httpStatus: number;
   finalUrl: string;
+  captureMode: PageScreenshotCaptureMode;
   title?: string;
 }> {
   const configuredUrl = new URL(websiteUrl);
@@ -588,11 +596,6 @@ async function capturePublicPage(
         configuredUrl,
         configuredPort,
       ).toString();
-      try {
-        await page.waitForLoadState('networkidle', { timeout: 4_000 });
-      } catch (error) {
-        if (!(error instanceof Error && error.name === 'TimeoutError')) throw error;
-      }
     } catch (error) {
       throw new PageScreenshotFailure('NAVIGATION_FAILED', error);
     }
@@ -603,12 +606,30 @@ async function capturePublicPage(
         height: document.documentElement.scrollHeight,
       }));
       const fullPage = dimensions.width <= VIEWPORT.width && dimensions.height <= MAX_PAGE_HEIGHT;
-      const screenshot = await page.screenshot({
-        type: 'jpeg',
-        quality: 75,
-        fullPage,
-        timeout: SCREENSHOT_TIMEOUT_MS,
-      });
+      let captureMode: PageScreenshotCaptureMode = fullPage ? 'full_page' : 'viewport_limited';
+      let screenshot: Buffer;
+      if (fullPage) {
+        try {
+          screenshot = await page.screenshot({
+            type: 'jpeg',
+            quality: 75,
+            fullPage: true,
+            timeout: FULL_PAGE_SCREENSHOT_TIMEOUT_MS,
+            animations: 'disabled',
+            caret: 'hide',
+          });
+        } catch (error) {
+          if (!isPlaywrightTimeoutError(error)) throw error;
+          captureMode = 'viewport_fallback';
+          screenshot = await captureViewportScreenshot(page);
+        }
+        if (screenshot.byteLength > MAX_SCREENSHOT_BYTES) {
+          captureMode = 'viewport_fallback';
+          screenshot = await captureViewportScreenshot(page);
+        }
+      } else {
+        screenshot = await captureViewportScreenshot(page);
+      }
       if (screenshot.byteLength > MAX_SCREENSHOT_BYTES) {
         throw new Error('Screenshot exceeded the configured size limit');
       }
@@ -616,9 +637,10 @@ async function capturePublicPage(
       return {
         content: screenshot,
         width: VIEWPORT.width,
-        height: fullPage ? Math.max(1, dimensions.height) : VIEWPORT.height,
+        height: captureMode === 'full_page' ? Math.max(1, dimensions.height) : VIEWPORT.height,
         httpStatus: navigationStatus,
         finalUrl,
+        captureMode,
         ...(title ? { title } : {}),
       };
     } catch (error) {
@@ -651,6 +673,21 @@ async function capturePublicPage(
       }
     }
   }
+}
+
+function captureViewportScreenshot(page: Page): Promise<Buffer> {
+  return page.screenshot({
+    type: 'jpeg',
+    quality: 75,
+    fullPage: false,
+    timeout: VIEWPORT_SCREENSHOT_TIMEOUT_MS,
+    animations: 'disabled',
+    caret: 'hide',
+  });
+}
+
+function isPlaywrightTimeoutError(error: unknown): boolean {
+  return error instanceof Error && error.name === 'TimeoutError';
 }
 
 function validateBrowserTarget(
@@ -774,6 +811,7 @@ function toMetadata(screenshot: PageScreenshot & { _id: Types.ObjectId }): PageS
     ...(screenshot.screenshotWidth && screenshot.screenshotHeight
       ? { dimensions: { width: screenshot.screenshotWidth, height: screenshot.screenshotHeight } }
       : {}),
+    ...(screenshot.captureMode ? { captureMode: screenshot.captureMode } : {}),
     ...(screenshot.snapshotId ? { snapshotId: screenshot.snapshotId } : {}),
     ...(failureCode ? { failureCode, failureMessage: FAILURE_MESSAGES[failureCode] } : {}),
   };

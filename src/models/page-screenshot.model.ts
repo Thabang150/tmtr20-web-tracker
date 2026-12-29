@@ -2,6 +2,8 @@ import { Model, Schema, Types, model } from 'mongoose';
 
 export const PAGE_SCREENSHOT_STATUSES = ['pending', 'running', 'completed', 'failed'] as const;
 export type PageScreenshotStatus = (typeof PAGE_SCREENSHOT_STATUSES)[number];
+export const PAGE_SCREENSHOT_CAPTURE_MODES = ['full_page', 'viewport_limited', 'viewport_fallback'] as const;
+export type PageScreenshotCaptureMode = (typeof PAGE_SCREENSHOT_CAPTURE_MODES)[number];
 
 export interface PageScreenshot {
   websiteId: Types.ObjectId;
@@ -16,6 +18,7 @@ export interface PageScreenshot {
   viewportHeight: number;
   screenshotWidth?: number;
   screenshotHeight?: number;
+  captureMode?: PageScreenshotCaptureMode;
   snapshotId?: string;
   failureCode?: string;
   failureMessage?: string;
@@ -39,6 +42,7 @@ const pageScreenshotSchema = new Schema<PageScreenshot, Model<PageScreenshot>>(
     viewportHeight: { type: Number, required: true, default: 1000 },
     screenshotWidth: { type: Number, min: 1 },
     screenshotHeight: { type: Number, min: 1 },
+    captureMode: { type: String, enum: PAGE_SCREENSHOT_CAPTURE_MODES },
     snapshotId: { type: String, trim: true, minlength: 64, maxlength: 64 },
     failureCode: { type: String, trim: true, maxlength: 50 },
     failureMessage: { type: String, trim: true, maxlength: 200 },
