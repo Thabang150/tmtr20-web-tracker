@@ -1,6 +1,7 @@
 import type { RequestHandler } from 'express';
 import { AppError } from '../middleware/error-handler.js';
 import { env } from '../config/env.js';
+import { logger } from '../config/logger.js';
 import * as socialService from '../services/social-integration.service.js';
 
 export const listConnections: RequestHandler = async (request, response, next) => {
@@ -50,10 +51,15 @@ export const youtubeCallback: RequestHandler = async (request, response) => {
     if (!state) throw new AppError(400, 'INVALID_OAUTH_STATE', 'OAuth state is missing');
     const code = typeof request.query.code === 'string' ? request.query.code : undefined;
     const providerError = typeof request.query.error === 'string' ? request.query.error : undefined;
-    await socialService.handleYouTubeCallback(state, code, providerError);
-    redirectToFrontend(response, 'youtube=connected', 'YouTube');
+    const connection = await socialService.handleYouTubeCallback(state, code, providerError);
+    redirectToFrontend(
+      response,
+      `youtube=connected&workspaceId=${encodeURIComponent(connection.workspaceId.toString())}`,
+      'YouTube',
+    );
   } catch (error) {
     const code = error instanceof AppError ? error.code : 'YOUTUBE_CONNECTION_FAILED';
+    logger.warn({ safeErrorCode: code }, 'YouTube OAuth callback did not complete');
     redirectToFrontend(response, `youtube=error&reason=${encodeURIComponent(code)}`, 'YouTube');
   }
 };

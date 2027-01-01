@@ -11,6 +11,7 @@ import { InstagramAdapter } from './instagram-adapter.js';
 import { YouTubeAdapter } from './youtube-adapter.js';
 import { decryptSocialCredentials, encryptSocialCredentials } from '../utils/social-credentials.js';
 import { hashToken } from '../utils/token.utils.js';
+import { logger } from '../config/logger.js';
 import type { SocialPlatform, SocialPlatformAdapter } from './social-integration.types.js';
 
 const STATE_TTL_MS = 10 * 60 * 1000;
@@ -19,10 +20,16 @@ const youtubeAdapter = new YouTubeAdapter();
 
 export async function listWorkspaceSocialConnections(userId: string, workspaceId: string) {
   await assertWorkspaceReadAccess(userId, workspaceId);
-  return SocialAccountConnectionModel.find({ workspaceId: new Types.ObjectId(workspaceId) })
+  const connections = await SocialAccountConnectionModel.find({ workspaceId: new Types.ObjectId(workspaceId) })
     .select('-encryptedCredentials')
     .sort({ createdAt: -1 })
     .lean();
+  logger.info({
+    workspaceId,
+    connectionCount: connections.length,
+    platforms: [...new Set(connections.map((connection) => connection.platform))],
+  }, 'Workspace social connections retrieved');
+  return connections;
 }
 
 export async function initiateInstagramConnection(userId: string, workspaceId: string) {
@@ -50,6 +57,7 @@ export async function initiateYouTubeConnection(userId: string, workspaceId: str
     platform: 'youtube',
     expiresAt: new Date(Date.now() + STATE_TTL_MS),
   });
+  logger.info({ workspaceId, userId, platform: 'youtube' }, 'YouTube OAuth state created');
   return { authorizationUrl: authorization.url };
 }
 
@@ -139,8 +147,15 @@ export async function handleInstagramCallback(state: string, code?: string, prov
 
 export async function handleYouTubeCallback(state: string, code?: string, providerError?: string) {
   const stateRecord = await consumeOAuthState(state, 'youtube');
+  const workspaceId = stateRecord.workspaceId.toString();
+  const userId = stateRecord.userId.toString();
+  logger.info({ workspaceId, userId, platform: 'youtube' }, 'YouTube OAuth state validated');
   await assertWorkspaceManagementAccess(stateRecord.userId.toString(), stateRecord.workspaceId.toString());
   if (providerError) {
+    logger.warn({
+      workspaceId,
+      safeErrorCode: providerError === 'access_denied' ? 'GOOGLE_ACCESS_DENIED' : 'YOUTUBE_AUTHORIZATION_FAILED',
+    }, 'Google authorization returned an error');
     await auditWorkspace(stateRecord.workspaceId, stateRecord.userId, 'SOCIAL_CONNECTION_FAILED', {
       platform: 'youtube',
       safeErrorCode: providerError === 'access_denied' ? 'GOOGLE_ACCESS_DENIED' : 'YOUTUBE_AUTHORIZATION_FAILED',
@@ -155,9 +170,18 @@ export async function handleYouTubeCallback(state: string, code?: string, provid
     throw new AppError(400, 'YOUTUBE_AUTHORIZATION_FAILED', 'Google did not return an authorization code');
   }
 
+  let callbackStage = 'token_exchange';
   try {
     const credentials = await youtubeAdapter.exchangeCode(code);
+    logger.info({ workspaceId, platform: 'youtube' }, 'YouTube OAuth token exchange succeeded');
+    callbackStage = 'channel_discovery';
     const profile = await youtubeAdapter.identifyAccount(credentials);
+    logger.info({
+      workspaceId,
+      platform: 'youtube',
+      platformAccountId: profile.platformAccountId,
+    }, 'YouTube channel identity verified');
+    callbackStage = 'connection_persistence';
     const existing = await SocialAccountConnectionModel.findOne({
       workspaceId: stateRecord.workspaceId,
       platform: 'youtube',
@@ -206,20 +230,33 @@ export async function handleYouTubeCallback(state: string, code?: string, provid
       },
       { upsert: true, new: true },
     );
+    logger.info({
+      workspaceId,
+      connectionId: connection._id.toString(),
+      platformAccountId: profile.platformAccountId,
+      updatedExisting: Boolean(existing),
+    }, 'YouTube connection persisted');
+    callbackStage = 'initial_sync';
     await auditWorkspace(stateRecord.workspaceId, stateRecord.userId, 'SOCIAL_CONNECTION_CONNECTED', {
       platform: 'youtube',
       connectionId: connection._id.toString(),
     });
     try {
       await runSocialSync(stateRecord.workspaceId.toString(), connection._id.toString(), stateRecord.userId.toString());
-    } catch {
-      // The sync run and connection store a safe error for display after the callback redirect.
+    } catch (error) {
+      logger.warn({
+        workspaceId,
+        connectionId: connection._id.toString(),
+        safeErrorCode: normalizeSafeError(error, 'youtube'),
+      }, 'Initial YouTube analytics sync failed; connection remains available');
     }
     return connection;
   } catch (error) {
     const safeErrorCode = normalizeSafeError(error, 'youtube');
+    logger.error({ workspaceId, stage: callbackStage, safeErrorCode }, 'YouTube callback processing failed');
     await auditWorkspace(stateRecord.workspaceId, stateRecord.userId, 'SOCIAL_CONNECTION_FAILED', {
       platform: 'youtube',
+      stage: callbackStage,
       safeErrorCode,
     });
     if (error instanceof AppError) throw error;
@@ -318,8 +355,19 @@ async function runSocialSync(workspaceId: string, connectionId: string, actorUse
     startedAt: new Date(),
     metricsFetched: 0,
   });
+  logger.info({
+    workspaceId,
+    connectionId: connection._id.toString(),
+    platform,
+    syncRunId: run._id.toString(),
+  }, 'Social metric sync started');
   try {
     let credentials = decryptSocialCredentials(connection.encryptedCredentials);
+    logger.info({
+      workspaceId,
+      connectionId: connection._id.toString(),
+      platform,
+    }, 'Social credentials decrypted');
     if (credentials.expiresAt && new Date(credentials.expiresAt) <= new Date(Date.now() + 5 * 60 * 1000)) {
       const expiresAt = new Date(credentials.expiresAt);
       if (platform === 'youtube') {
@@ -335,6 +383,7 @@ async function runSocialSync(workspaceId: string, connectionId: string, actorUse
             },
           },
         );
+        logger.info({ workspaceId, connectionId: connection._id.toString() }, 'YouTube access token refreshed');
       } else {
         if (expiresAt <= new Date()) {
           await SocialAccountConnectionModel.updateOne(
@@ -368,7 +417,19 @@ async function runSocialSync(workspaceId: string, connectionId: string, actorUse
     if (profile.platformAccountId !== connection.platformAccountId) {
       throw providerError(platform === 'youtube' ? 'YOUTUBE_CHANNEL_CHANGED' : 'SOCIAL_ACCOUNT_CHANGED');
     }
+    logger.info({
+      workspaceId,
+      connectionId: connection._id.toString(),
+      platform,
+      platformAccountId: profile.platformAccountId,
+    }, 'Social account identity verified for sync');
     const accountMetrics = await adapter.getAccountMetrics(credentials, profile.platformAccountId);
+    logger.info({
+      workspaceId,
+      connectionId: connection._id.toString(),
+      platform,
+      metricCount: accountMetrics.length,
+    }, 'Social provider metrics retrieved');
     const metricRows = [...accountMetrics, ...(profile.publicMetrics ?? [])]
       .map((metric) => metricRow(connection, 'account', profile.platformAccountId, metric));
     if (adapter.getMedia && adapter.getMediaMetrics) {
@@ -403,6 +464,12 @@ async function runSocialSync(workspaceId: string, connectionId: string, actorUse
         { ordered: false },
       );
     }
+    logger.info({
+      workspaceId,
+      connectionId: connection._id.toString(),
+      platform,
+      snapshotCount: metricRows.length,
+    }, 'Social metric snapshots persisted');
     await SocialAccountConnectionModel.updateOne(
       { _id: connection._id },
       {
@@ -428,8 +495,20 @@ async function runSocialSync(workspaceId: string, connectionId: string, actorUse
       : true;
     await SocialAccountConnectionModel.updateOne(
       { _id: connection._id },
-      { $set: { status: requiresReauthorization ? 'REAUTH_REQUIRED' : 'ERROR', lastSafeErrorCode: safeErrorCode } },
+      {
+        $set: {
+          status: requiresReauthorization ? 'REAUTH_REQUIRED' : platform === 'youtube' ? 'CONNECTED' : 'ERROR',
+          lastSafeErrorCode: safeErrorCode,
+        },
+      },
     );
+    logger.warn({
+      workspaceId,
+      connectionId: connection._id.toString(),
+      platform,
+      safeErrorCode,
+      requiresReauthorization,
+    }, 'Social metric sync failed');
     await SocialSyncRunModel.updateOne(
       { _id: run._id },
       { $set: { status: 'FAILED', completedAt: new Date(), safeErrorCode } },

@@ -202,12 +202,17 @@ export class YouTubeAdapter implements SocialPlatformAdapter {
 }
 
 async function postToken(body: Record<string, string>): Promise<Record<string, unknown>> {
-  const response = await fetch(GOOGLE_TOKEN_URL, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-    body: new URLSearchParams(body),
-    signal: AbortSignal.timeout(15_000),
-  });
+  let response: Response;
+  try {
+    response = await fetch(GOOGLE_TOKEN_URL, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams(body),
+      signal: AbortSignal.timeout(15_000),
+    });
+  } catch {
+    throw providerError('YOUTUBE_NETWORK_ERROR');
+  }
   const payload = await readJson(response);
   if (!response.ok) {
     const providerCode = stringField(payload, 'error');
