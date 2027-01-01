@@ -90,6 +90,20 @@ const envSchema = z.object({
       path: ['SOCIAL_TOKEN_ENCRYPTION_KEY'],
     });
   }
+  const socialIntegrationConfigured = instagramValues.some(Boolean) || youtubeValues.some(Boolean);
+  if (socialIntegrationConfigured && configuration.SOCIAL_TOKEN_ENCRYPTION_KEY) {
+    const encodedKey = configuration.SOCIAL_TOKEN_ENCRYPTION_KEY;
+    const key = /^[a-f0-9]{64}$/i.test(encodedKey)
+      ? Buffer.from(encodedKey, 'hex')
+      : Buffer.from(encodedKey, 'base64');
+    if (key.byteLength !== 32) {
+      context.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: 'SOCIAL_TOKEN_ENCRYPTION_KEY must encode exactly 32 bytes',
+        path: ['SOCIAL_TOKEN_ENCRYPTION_KEY'],
+      });
+    }
+  }
   if (
     configuration.NODE_ENV === 'production' &&
     configuration.INSTAGRAM_OAUTH_CALLBACK_URL &&

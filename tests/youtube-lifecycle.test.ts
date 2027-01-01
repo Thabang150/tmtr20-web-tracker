@@ -44,6 +44,7 @@ test('YouTube callback persists and lists one workspace connection, carries work
   const { SocialSyncRunModel } = await import('../src/models/social-sync-run.model.js');
   const { WorkspaceAuditModel } = await import('../src/models/workspace-audit.model.js');
   const { WorkspaceMembershipModel } = await import('../src/models/workspace-membership.model.js');
+  const { env } = await import('../src/config/env.js');
   const socialService = await import('../src/services/social-integration.service.js');
   const { youtubeCallback } = await import('../src/controllers/social-integration.controller.js');
   const restore: Array<() => void> = [];
@@ -52,6 +53,7 @@ test('YouTube callback persists and lists one workspace connection, carries work
   const connectionId = new mongoose.Types.ObjectId();
   let connection: Record<string, unknown> | null = null;
   const connectionUpserts: Array<Record<string, unknown>> = [];
+  const auditEvents: Array<Record<string, unknown>> = [];
   const snapshotWrites: Array<Array<Record<string, unknown>>> = [];
   let redirectedUrl = '';
   const originalFetch = globalThis.fetch;
@@ -91,13 +93,17 @@ test('YouTube callback persists and lists one workspace connection, carries work
   replaceMethod(WorkspaceMembershipModel, 'findOne', () => ({
     lean: async () => ({ role: 'OWNER' }),
   }), restore);
-  replaceMethod(WorkspaceAuditModel, 'create', async () => ({}), restore);
+  replaceMethod(WorkspaceAuditModel, 'create', async (event: Record<string, unknown>) => {
+    auditEvents.push(event);
+    return {};
+  }, restore);
   replaceMethod(SocialAccountConnectionModel, 'findOne', () => ({
     select: async () => connection,
   }), restore);
   replaceMethod(SocialAccountConnectionModel, 'findOneAndUpdate', async (filter: Record<string, unknown>, update: Record<string, unknown>) => {
     connectionUpserts.push(filter);
     const values = update.$set as Record<string, unknown>;
+    await new SocialAccountConnectionModel(values).validate();
     connection = {
       _id: connectionId,
       workspaceId: values.workspaceId,
@@ -153,6 +159,29 @@ test('YouTube callback persists and lists one workspace connection, carries work
     assert.equal(callbackUrl.pathname, '/websites');
     assert.equal(callbackUrl.searchParams.get('youtube'), 'connected');
     assert.equal(callbackUrl.searchParams.get('workspaceId'), workspaceId.toString());
+    const encryptionKey = env.SOCIAL_TOKEN_ENCRYPTION_KEY;
+    const savedConnection = connection;
+    env.SOCIAL_TOKEN_ENCRYPTION_KEY = 'invalid-key';
+    connection = null;
+    redirectedUrl = '';
+    const invalidKeyRequest = {
+      ...callbackRequest,
+      query: { ...callbackRequest.query, state: 'invalid-key-state' },
+    };
+    try {
+      await youtubeCallback(invalidKeyRequest as never, callbackResponse as never, (() => undefined) as never);
+    } finally {
+      env.SOCIAL_TOKEN_ENCRYPTION_KEY = encryptionKey;
+      connection = savedConnection;
+    }
+    const persistenceFailure = [...auditEvents].reverse().find((event) =>
+      event.action === 'SOCIAL_CONNECTION_FAILED',
+    );
+    const failureDetails = persistenceFailure?.details as Record<string, unknown>;
+    assert.equal(failureDetails.stage, 'credential_encryption');
+    assert.equal(failureDetails.safeErrorCode, 'SOCIAL_TOKEN_ENCRYPTION_KEY_INVALID');
+    assert.equal(new URL(redirectedUrl).searchParams.get('reason'), 'SOCIAL_TOKEN_ENCRYPTION_KEY_INVALID');
+    assert.doesNotMatch(JSON.stringify(failureDetails), /mock-access-token|mock-refresh-token|mock-authorization-code/);
 
     const listed = await socialService.listWorkspaceSocialConnections(userId.toString(), workspaceId.toString());
     assert.equal(listed.length, 1);

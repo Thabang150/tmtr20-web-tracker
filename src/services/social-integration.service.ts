@@ -181,18 +181,26 @@ export async function handleYouTubeCallback(state: string, code?: string, provid
       platform: 'youtube',
       platformAccountId: profile.platformAccountId,
     }, 'YouTube channel identity verified');
-    callbackStage = 'connection_persistence';
+    callbackStage = 'connection_lookup';
     const existing = await SocialAccountConnectionModel.findOne({
       workspaceId: stateRecord.workspaceId,
       platform: 'youtube',
       platformAccountId: profile.platformAccountId,
     }).select('+encryptedCredentials');
+    callbackStage = 'credential_decryption';
     const previousCredentials = existing?.encryptedCredentials
       ? decryptSocialCredentials(existing.encryptedCredentials)
       : undefined;
     const refreshToken = credentials.refreshToken ?? previousCredentials?.refreshToken;
     if (!refreshToken) throw new AppError(400, 'YOUTUBE_REFRESH_TOKEN_MISSING', 'Google did not provide offline access; reconnect and approve access');
     const now = new Date();
+    callbackStage = 'credential_encryption';
+    const encryptedCredentials = encryptSocialCredentials({
+      accessToken: credentials.accessToken,
+      refreshToken,
+      ...(credentials.expiresAt ? { expiresAt: credentials.expiresAt } : {}),
+    });
+    callbackStage = 'connection_upsert';
     const connection = await SocialAccountConnectionModel.findOneAndUpdate(
       {
         workspaceId: stateRecord.workspaceId,
@@ -208,11 +216,7 @@ export async function handleYouTubeCallback(state: string, code?: string, provid
           username: profile.username,
           accountType: profile.accountType,
           profileImageUrl: profile.profileImageUrl,
-          encryptedCredentials: encryptSocialCredentials({
-            accessToken: credentials.accessToken,
-            refreshToken,
-            ...(credentials.expiresAt ? { expiresAt: credentials.expiresAt } : {}),
-          }),
+          encryptedCredentials,
           credentialsKeyVersion: 1,
           grantedPermissions: credentials.grantedPermissions ?? [],
           requestedPermissions: [
@@ -253,7 +257,12 @@ export async function handleYouTubeCallback(state: string, code?: string, provid
     return connection;
   } catch (error) {
     const safeErrorCode = normalizeSafeError(error, 'youtube');
-    logger.error({ workspaceId, stage: callbackStage, safeErrorCode }, 'YouTube callback processing failed');
+    logger.error({
+      workspaceId,
+      stage: callbackStage,
+      safeErrorCode,
+      ...safePersistenceErrorDetails(error),
+    }, 'YouTube callback processing failed');
     await auditWorkspace(stateRecord.workspaceId, stateRecord.userId, 'SOCIAL_CONNECTION_FAILED', {
       platform: 'youtube',
       stage: callbackStage,
@@ -666,4 +675,41 @@ function normalizeSafeError(error: unknown, platform: SocialPlatform = 'instagra
     if (/^[A-Z0-9_]{1,100}$/.test(code)) return code;
   }
   return platform === 'youtube' ? 'YOUTUBE_API_ERROR' : 'INSTAGRAM_API_ERROR';
+}
+
+function safePersistenceErrorDetails(error: unknown): Record<string, unknown> {
+  if (!error || typeof error !== 'object') return {};
+  const details = error as {
+    name?: unknown;
+    code?: unknown;
+    codeName?: unknown;
+    errors?: Record<string, unknown>;
+    keyPattern?: Record<string, unknown>;
+  };
+  const fields: Record<string, unknown> = {};
+  const name = safeErrorLabel(details.name);
+  const codeName = safeErrorLabel(details.codeName);
+  const code = typeof details.code === 'number' && Number.isFinite(details.code)
+    ? details.code
+    : safeErrorLabel(details.code);
+  if (name) fields.errorName = name;
+  if (code !== undefined) fields.errorCode = code;
+  if (codeName) fields.errorCodeName = codeName;
+  if (details.errors && typeof details.errors === 'object') {
+    fields.validationFields = Object.keys(details.errors)
+      .filter((field) => /^[A-Za-z0-9_.-]{1,100}$/.test(field))
+      .slice(0, 20);
+  }
+  if (details.keyPattern && typeof details.keyPattern === 'object') {
+    fields.duplicateKeyFields = Object.keys(details.keyPattern)
+      .filter((field) => /^[A-Za-z0-9_.-]{1,100}$/.test(field))
+      .slice(0, 20);
+  }
+  return fields;
+}
+
+function safeErrorLabel(value: unknown): string | undefined {
+  return typeof value === 'string' && /^[A-Za-z][A-Za-z0-9_.-]{0,99}$/.test(value)
+    ? value
+    : undefined;
 }

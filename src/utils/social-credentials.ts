@@ -54,10 +54,24 @@ export function decryptSocialCredentials(payload: string): SocialCredentials {
 
 function getEncryptionKey(): Buffer {
   const encoded = env.SOCIAL_TOKEN_ENCRYPTION_KEY;
-  if (!encoded) throw new Error('SOCIAL_TOKEN_ENCRYPTION_KEY is not configured');
+  if (!encoded) {
+    throw credentialEncryptionError(
+      'SOCIAL_TOKEN_ENCRYPTION_KEY_MISSING',
+      'SOCIAL_TOKEN_ENCRYPTION_KEY is not configured',
+    );
+  }
   const key = /^[a-f0-9]{64}$/i.test(encoded)
     ? Buffer.from(encoded, 'hex')
     : Buffer.from(encoded, 'base64');
-  if (key.byteLength !== 32) throw new Error('SOCIAL_TOKEN_ENCRYPTION_KEY must encode exactly 32 bytes');
+  if (key.byteLength !== 32) {
+    throw credentialEncryptionError(
+      'SOCIAL_TOKEN_ENCRYPTION_KEY_INVALID',
+      'SOCIAL_TOKEN_ENCRYPTION_KEY must encode exactly 32 bytes',
+    );
+  }
   return key;
+}
+
+function credentialEncryptionError(code: string, message: string): Error & { code: string } {
+  return Object.assign(new Error(message), { code });
 }
