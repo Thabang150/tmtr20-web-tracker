@@ -58,6 +58,12 @@ services:
         sync: false
       - key: FACEBOOK_OAUTH_CALLBACK_URL
         sync: false
+      - key: TIKTOK_CLIENT_KEY
+        sync: false
+      - key: TIKTOK_CLIENT_SECRET
+        sync: false
+      - key: TIKTOK_OAUTH_CALLBACK_URL
+        value: https://tmtr20-web-tracker.onrender.com/api/social/oauth/tiktok/callback
       - key: SOCIAL_TOKEN_ENCRYPTION_KEY
         sync: false
       - key: RESEND_API_KEY

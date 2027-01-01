@@ -1,4 +1,4 @@
-export type SocialPlatform = 'instagram' | 'youtube' | 'facebook';
+export type SocialPlatform = 'instagram' | 'youtube' | 'facebook' | 'tiktok';
 
 export type SocialAuthorizationUrl = {
   url: string;
@@ -9,7 +9,9 @@ export type SocialCredentials = {
   accessToken: string;
   refreshToken?: string;
   expiresAt?: Date;
+  refreshTokenExpiresAt?: Date;
   grantedPermissions?: string[];
+  providerAccountId?: string;
 };
 
 export type SocialAccountProfile = {
@@ -19,6 +21,11 @@ export type SocialAccountProfile = {
   accountType?: string;
   accountCategory?: string;
   profileImageUrl?: string;
+  platformAccountUnionId?: string;
+  profileDeepLink?: string;
+  bioDescription?: string;
+  isVerified?: boolean;
+  accountMetrics?: SocialMetric[];
   publicMetrics?: SocialMetric[];
 };
 
@@ -39,6 +46,14 @@ export type SocialMediaItem = {
   permalink?: string;
   caption?: string;
   timestamp?: Date;
+  title?: string;
+  description?: string;
+  shareUrl?: string;
+  embedUrl?: string;
+  coverImageUrl?: string;
+  coverImageExpiresAt?: Date;
+  durationSeconds?: number;
+  metrics?: SocialMetric[];
 };
 
 export interface SocialPlatformAdapter {

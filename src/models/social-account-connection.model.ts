@@ -1,7 +1,7 @@
 import { Model, Schema, Types, model } from 'mongoose';
 import type { SocialPlatform } from '../services/social-integration.types.js';
 
-export const SOCIAL_PLATFORMS: SocialPlatform[] = ['instagram', 'youtube', 'facebook'];
+export const SOCIAL_PLATFORMS: SocialPlatform[] = ['instagram', 'youtube', 'facebook', 'tiktok'];
 export const SOCIAL_CONNECTION_STATUSES = ['CONNECTED', 'REAUTH_REQUIRED', 'DISCONNECTED', 'ERROR'] as const;
 export type SocialConnectionStatus = (typeof SOCIAL_CONNECTION_STATUSES)[number];
 
@@ -14,6 +14,10 @@ export interface SocialAccountConnection {
   accountType?: string;
   accountCategory?: string;
   profileImageUrl?: string;
+  platformAccountUnionId?: string;
+  profileDeepLink?: string;
+  bioDescription?: string;
+  isVerified?: boolean;
   encryptedCredentials: string;
   credentialsKeyVersion: number;
   grantedPermissions: string[];
@@ -24,6 +28,8 @@ export interface SocialAccountConnection {
   refreshTokenExpiresAt?: Date;
   tokenIssuedAt?: Date;
   tokenRefreshedAt?: Date;
+  tokenRefreshLeaseId?: string;
+  tokenRefreshLeaseExpiresAt?: Date;
   lastConnectedAt?: Date;
   lastSyncedAt?: Date;
   disconnectedAt?: Date;
@@ -42,6 +48,10 @@ const socialAccountConnectionSchema = new Schema<SocialAccountConnection, Model<
     accountType: { type: String, trim: true, maxlength: 100 },
     accountCategory: { type: String, trim: true, maxlength: 200 },
     profileImageUrl: { type: String, trim: true, maxlength: 2048 },
+    platformAccountUnionId: { type: String, trim: true, maxlength: 200 },
+    profileDeepLink: { type: String, trim: true, maxlength: 2048 },
+    bioDescription: { type: String, trim: true, maxlength: 2000 },
+    isVerified: { type: Boolean },
     encryptedCredentials: { type: String, required: true, select: false },
     credentialsKeyVersion: { type: Number, required: true, default: 1 },
     grantedPermissions: { type: [String], required: true, default: [] },
@@ -52,6 +62,8 @@ const socialAccountConnectionSchema = new Schema<SocialAccountConnection, Model<
     refreshTokenExpiresAt: { type: Date },
     tokenIssuedAt: { type: Date },
     tokenRefreshedAt: { type: Date },
+    tokenRefreshLeaseId: { type: String, select: false },
+    tokenRefreshLeaseExpiresAt: { type: Date, select: false },
     lastConnectedAt: { type: Date },
     lastSyncedAt: { type: Date },
     disconnectedAt: { type: Date },

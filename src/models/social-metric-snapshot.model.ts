@@ -22,7 +22,7 @@ const socialMetricSnapshotSchema = new Schema<SocialMetricSnapshot, Model<Social
   {
     workspaceId: { type: Schema.Types.ObjectId, ref: 'BusinessWorkspace', required: true, index: true },
     connectionId: { type: Schema.Types.ObjectId, ref: 'SocialAccountConnection', required: true, index: true },
-    platform: { type: String, enum: ['instagram', 'youtube', 'facebook'], required: true },
+    platform: { type: String, enum: ['instagram', 'youtube', 'facebook', 'tiktok'], required: true },
     scope: { type: String, enum: ['account', 'media'], required: true },
     scopeId: { type: String, required: true, trim: true, maxlength: 200 },
     metricName: { type: String, required: true, trim: true, maxlength: 100 },

@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import { Types } from 'mongoose';
 import { AppError } from '../middleware/error-handler.js';
 import { env } from '../config/env.js';
@@ -6,19 +7,29 @@ import { WorkspaceMembershipModel } from '../models/workspace-membership.model.j
 import { SocialOAuthStateModel } from '../models/social-oauth-state.model.js';
 import { SocialAccountConnectionModel } from '../models/social-account-connection.model.js';
 import { SocialMetricSnapshotModel } from '../models/social-metric-snapshot.model.js';
+import { SocialMediaItemModel } from '../models/social-media-item.model.js';
 import { SocialSyncRunModel } from '../models/social-sync-run.model.js';
 import { InstagramAdapter } from './instagram-adapter.js';
 import { YouTubeAdapter } from './youtube-adapter.js';
 import { FacebookAdapter } from './facebook-adapter.js';
+import { TikTokAdapter, TIKTOK_REQUESTED_SCOPES } from './tiktok-adapter.js';
 import { decryptSocialCredentials, encryptSocialCredentials } from '../utils/social-credentials.js';
 import { hashToken } from '../utils/token.utils.js';
 import { logger } from '../config/logger.js';
-import type { SocialPlatform, SocialPlatformAdapter } from './social-integration.types.js';
+import type {
+  SocialAccountProfile,
+  SocialCredentials,
+  SocialMediaItem,
+  SocialMetric,
+  SocialPlatform,
+  SocialPlatformAdapter,
+} from './social-integration.types.js';
 
 const STATE_TTL_MS = 10 * 60 * 1000;
 const instagramAdapter = new InstagramAdapter();
 const youtubeAdapter = new YouTubeAdapter();
 const facebookAdapter = new FacebookAdapter();
+const tiktokAdapter = new TikTokAdapter();
 
 export async function listWorkspaceSocialConnections(userId: string, workspaceId: string) {
   await assertWorkspaceReadAccess(userId, workspaceId);
@@ -75,6 +86,21 @@ export async function initiateFacebookConnection(userId: string, workspaceId: st
     expiresAt: new Date(Date.now() + STATE_TTL_MS),
   });
   logger.info({ platform: 'facebook', stage: 'oauth_state_created' }, 'Facebook OAuth state created');
+  return { authorizationUrl: authorization.url };
+}
+
+export async function initiateTikTokConnection(userId: string, workspaceId: string) {
+  requireTikTokConfiguration();
+  await assertWorkspaceManagementAccess(userId, workspaceId);
+  const authorization = await tiktokAdapter.createAuthorizationUrl(workspaceId, userId);
+  await SocialOAuthStateModel.create({
+    stateHash: hashToken(authorization.state),
+    workspaceId: new Types.ObjectId(workspaceId),
+    userId: new Types.ObjectId(userId),
+    platform: 'tiktok',
+    expiresAt: new Date(Date.now() + STATE_TTL_MS),
+  });
+  logger.info({ platform: 'tiktok', stage: 'oauth_state_created' }, 'TikTok OAuth state created');
   return { authorizationUrl: authorization.url };
 }
 
@@ -442,6 +468,121 @@ export async function handleFacebookCallback(state: string, code?: string, autho
   }
 }
 
+export async function handleTikTokCallback(state: string, code?: string, authorizationError?: string) {
+  const stateRecord = await consumeOAuthState(state, 'tiktok');
+  const workspaceId = stateRecord.workspaceId.toString();
+  const userId = stateRecord.userId.toString();
+  let callbackStage = 'workspace_permission_check';
+  try {
+    await assertWorkspaceManagementAccess(userId, workspaceId);
+    if (authorizationError) {
+      throw new AppError(400, 'TIKTOK_AUTHORIZATION_FAILED', 'TikTok authorization was not completed');
+    }
+    if (!code) {
+      throw new AppError(400, 'TIKTOK_AUTHORIZATION_FAILED', 'TikTok did not return an authorization code');
+    }
+
+    callbackStage = 'token_exchange';
+    const credentials = await tiktokAdapter.exchangeCode(code);
+    if (!credentials.grantedPermissions?.includes('user.info.basic')) {
+      throw new AppError(400, 'TIKTOK_REQUIRED_SCOPE_MISSING', 'TikTok basic profile access is required');
+    }
+
+    callbackStage = 'account_discovery';
+    const profile = await tiktokAdapter.identifyAccount(credentials);
+    if (profile.platformAccountId !== credentials.providerAccountId) {
+      throw new AppError(400, 'TIKTOK_ACCOUNT_IDENTITY_MISMATCH', 'TikTok account identity could not be verified');
+    }
+
+    callbackStage = 'connection_lookup';
+    const filter = {
+      workspaceId: stateRecord.workspaceId,
+      platform: 'tiktok' as const,
+      platformAccountId: profile.platformAccountId,
+    };
+    const existing = await SocialAccountConnectionModel.findOne(filter).select('+encryptedCredentials');
+    const now = new Date();
+    callbackStage = 'credential_encryption';
+    const encryptedCredentials = encryptSocialCredentials(credentials);
+    const profileUpdates = socialProfileUpdates(profile);
+    const update = {
+      $set: {
+        ...filter,
+        ...profileUpdates.set,
+        encryptedCredentials,
+        credentialsKeyVersion: 1,
+        grantedPermissions: credentials.grantedPermissions ?? [],
+        requestedPermissions: [...TIKTOK_REQUESTED_SCOPES],
+        verifiedPermissions: credentials.grantedPermissions ?? [],
+        status: 'CONNECTED' as const,
+        accessTokenExpiresAt: credentials.expiresAt,
+        refreshTokenExpiresAt: credentials.refreshTokenExpiresAt,
+        lastConnectedAt: now,
+        tokenIssuedAt: now,
+        tokenRefreshedAt: now,
+      },
+      $unset: {
+        ...profileUpdates.unset,
+        disconnectedAt: '',
+        lastSafeErrorCode: '',
+        tokenRefreshLeaseId: '',
+        tokenRefreshLeaseExpiresAt: '',
+      },
+    };
+
+    callbackStage = 'connection_persistence';
+    let connection;
+    try {
+      connection = await SocialAccountConnectionModel.findOneAndUpdate(filter, update, {
+        upsert: true,
+        new: true,
+      });
+    } catch (error) {
+      if (!isDuplicateKeyError(error)) throw error;
+      connection = await SocialAccountConnectionModel.findOneAndUpdate(filter, update, { new: true });
+      if (!connection) throw error;
+    }
+
+    logger.info({
+      platform: 'tiktok',
+      stage: callbackStage,
+      updatedExisting: Boolean(existing),
+    }, 'TikTok account connection persisted');
+    await auditWorkspace(stateRecord.workspaceId, stateRecord.userId, 'SOCIAL_CONNECTION_CONNECTED', {
+      platform: 'tiktok',
+      connectionId: connection._id.toString(),
+    });
+
+    callbackStage = 'initial_sync';
+    try {
+      await runSocialSync(workspaceId, connection._id.toString(), userId);
+    } catch (error) {
+      logger.warn({
+        platform: 'tiktok',
+        stage: callbackStage,
+        safeErrorCode: normalizeSafeError(error, 'tiktok'),
+      }, 'Initial TikTok sync failed; connection remains available');
+    }
+    return connection;
+  } catch (error) {
+    const safeErrorCode = normalizeSafeError(error, 'tiktok');
+    logger.warn({
+      platform: 'tiktok',
+      stage: callbackStage,
+      safeErrorCode,
+      ...safePersistenceErrorDetails(error),
+    }, 'TikTok OAuth callback did not complete');
+    await auditWorkspace(stateRecord.workspaceId, stateRecord.userId, 'SOCIAL_CONNECTION_FAILED', {
+      platform: 'tiktok',
+      stage: callbackStage,
+      safeErrorCode,
+    });
+    if (error instanceof Error) Object.assign(error, { workspaceId });
+    if (error instanceof AppError) throw error;
+    throw new AppError(502, safeErrorCode, 'TikTok account connection could not be completed');
+  }
+}
+
 export async function syncSocialConnection(userId: string, workspaceId: string, connectionId: string) {
   await assertWorkspaceManagementAccess(userId, workspaceId);
   const connection = await SocialAccountConnectionModel.findOne({
@@ -502,6 +643,29 @@ export async function getWorkspaceSocialMetrics(userId: string, workspaceId: str
   }).sort({ capturedAt: -1 }).lean();
 }
 
+export async function getWorkspaceSocialMediaItems(userId: string, workspaceId: string, connectionId: string) {
+  await assertWorkspaceReadAccess(userId, workspaceId);
+  const workspaceObjectId = new Types.ObjectId(workspaceId);
+  const connection = await SocialAccountConnectionModel.findOne({
+    _id: connectionId,
+    workspaceId: workspaceObjectId,
+  }).lean();
+  if (!connection) throw new AppError(404, 'SOCIAL_CONNECTION_NOT_FOUND', 'Social connection not found');
+  if (connection.platform !== 'tiktok') return [];
+  const mediaItems = await SocialMediaItemModel.find({
+    workspaceId: workspaceObjectId,
+    connectionId: connection._id,
+    platform: 'tiktok',
+  }).sort({ publishedAt: -1, lastObservedAt: -1 }).lean();
+  const now = Date.now();
+  return mediaItems.map(({ coverImageUrl, coverImageExpiresAt, ...item }) => ({
+    ...item,
+    ...(coverImageUrl && coverImageExpiresAt && coverImageExpiresAt.getTime() > now
+      ? { coverImageUrl }
+      : {}),
+  }));
+}
+
 async function runSocialSync(workspaceId: string, connectionId: string, actorUserId: string) {
   const connection = await SocialAccountConnectionModel.findById(connectionId).select('+encryptedCredentials');
   if (!connection || connection.workspaceId.toString() !== workspaceId) {
@@ -509,9 +673,15 @@ async function runSocialSync(workspaceId: string, connectionId: string, actorUse
   }
   const platform = connection.platform;
   const adapter = getAdapter(platform);
-  if ((platform === 'youtube' || platform === 'facebook') && connection.status !== 'CONNECTED') {
-    const code = platform === 'youtube' ? 'YOUTUBE_REAUTH_REQUIRED' : 'FACEBOOK_REAUTH_REQUIRED';
-    throw new AppError(409, code, `Reconnect ${platform === 'youtube' ? 'YouTube' : 'Facebook'} before syncing`);
+  if (
+    (platform === 'youtube' || platform === 'facebook' || platform === 'tiktok') &&
+    connection.status !== 'CONNECTED'
+  ) {
+    const code = platform === 'youtube'
+      ? 'YOUTUBE_REAUTH_REQUIRED'
+      : platform === 'facebook' ? 'FACEBOOK_REAUTH_REQUIRED' : 'TIKTOK_REAUTH_REQUIRED';
+    const name = platform === 'youtube' ? 'YouTube' : platform === 'facebook' ? 'Facebook' : 'TikTok';
+    throw new AppError(409, code, `Reconnect ${name} before syncing`);
   }
   const activeRun = await SocialSyncRunModel.findOne({
     connectionId: connection._id,
@@ -590,6 +760,9 @@ async function runSocialSync(workspaceId: string, connectionId: string, actorUse
             },
           },
         );
+      } else if (platform === 'tiktok') {
+        credentials = await refreshTikTokCredentials(connection, credentials);
+        logger.info({ platform, stage: 'token_refresh_committed' }, 'TikTok access and refresh tokens rotated');
       } else {
         await SocialAccountConnectionModel.updateOne(
           { _id: connection._id },
@@ -598,84 +771,150 @@ async function runSocialSync(workspaceId: string, connectionId: string, actorUse
         throw providerError('FACEBOOK_REAUTH_REQUIRED');
       }
     }
-    const profile = await adapter.identifyAccount(credentials);
-    if (profile.platformAccountId !== connection.platformAccountId) {
+    let profile: SocialAccountProfile | undefined;
+    const partialErrors: string[] = [];
+    if (platform === 'tiktok') {
+      try {
+        const result = await withTikTokTokenRetry(
+          connection,
+          credentials,
+          (freshCredentials) => adapter.identifyAccount(freshCredentials),
+        );
+        profile = result.value;
+        credentials = result.credentials;
+      } catch (error) {
+        const safeErrorCode = normalizeSafeError(error, platform);
+        if (isFatalTikTokSyncError(safeErrorCode)) throw error;
+        partialErrors.push(safeErrorCode);
+        logger.warn({ platform, stage: 'profile_discovery', safeErrorCode }, 'TikTok profile fields are unavailable');
+      }
+    } else {
+      profile = await adapter.identifyAccount(credentials);
+    }
+    if (profile && profile.platformAccountId !== connection.platformAccountId) {
       const changedCode = platform === 'youtube'
         ? 'YOUTUBE_CHANNEL_CHANGED'
-        : platform === 'facebook' ? 'FACEBOOK_PAGE_CHANGED' : 'SOCIAL_ACCOUNT_CHANGED';
+        : platform === 'facebook' ? 'FACEBOOK_PAGE_CHANGED' : 'TIKTOK_ACCOUNT_IDENTITY_MISMATCH';
       throw providerError(changedCode);
     }
     logger.info({
       workspaceId,
       connectionId: connection._id.toString(),
       platform,
-      ...(platform === 'facebook' ? {} : { platformAccountId: profile.platformAccountId }),
-    }, 'Social account identity verified for sync');
-    const accountMetrics = await adapter.getAccountMetrics(credentials, profile.platformAccountId);
+      ...(platform === 'facebook' || platform === 'tiktok'
+        ? {}
+        : { platformAccountId: profile?.platformAccountId ?? connection.platformAccountId }),
+    }, profile ? 'Social account identity verified for sync' : 'Using stored TikTok account identity for partial sync');
+    let accountMetrics: SocialMetric[] = [];
+    try {
+      if (platform === 'tiktok') {
+        const result = await withTikTokTokenRetry(
+          connection,
+          credentials,
+          (freshCredentials) => adapter.getAccountMetrics(freshCredentials, connection.platformAccountId),
+        );
+        accountMetrics = result.value;
+        credentials = result.credentials;
+      } else {
+        accountMetrics = await adapter.getAccountMetrics(credentials, profile!.platformAccountId);
+      }
+    } catch (error) {
+      if (platform !== 'tiktok') throw error;
+      const safeErrorCode = normalizeSafeError(error, platform);
+      if (isFatalTikTokSyncError(safeErrorCode)) throw error;
+      partialErrors.push(safeErrorCode);
+      logger.warn({ platform, stage: 'profile_statistics', safeErrorCode }, 'TikTok profile statistics are unavailable');
+    }
     logger.info({
       workspaceId,
       connectionId: connection._id.toString(),
       platform,
       metricCount: accountMetrics.length,
     }, 'Social provider metrics retrieved');
-    const metricRows = [...accountMetrics, ...(profile.publicMetrics ?? [])]
-      .map((metric) => metricRow(connection, 'account', profile.platformAccountId, metric));
+    const accountId = profile?.platformAccountId ?? connection.platformAccountId;
+    const accountRows = [...accountMetrics, ...(profile?.accountMetrics ?? []), ...(profile?.publicMetrics ?? [])]
+      .map((metric) => metricRow(connection, 'account', accountId, metric));
+    await persistMetricRows(accountRows);
+    let mediaRows: ReturnType<typeof metricRow>[] = [];
     if (adapter.getMedia && adapter.getMediaMetrics) {
-      const media = await adapter.getMedia(credentials, profile.platformAccountId);
-      for (const item of media) {
-        let mediaMetrics: Awaited<ReturnType<NonNullable<typeof adapter.getMediaMetrics>>>;
-        try {
-          mediaMetrics = await adapter.getMediaMetrics(credentials, item.platformMediaId, item.mediaProductType);
-        } catch {
-          mediaMetrics = [];
+      let media: SocialMediaItem[] = [];
+      try {
+        if (platform === 'tiktok') {
+          const result = await withTikTokTokenRetry(
+            connection,
+            credentials,
+            (freshCredentials) => adapter.getMedia!(freshCredentials, connection.platformAccountId),
+          );
+          media = result.value;
+          credentials = result.credentials;
+        } else {
+          media = await adapter.getMedia(credentials, profile!.platformAccountId);
         }
-        metricRows.push(...mediaMetrics.map((metric) => metricRow(connection, 'media', item.platformMediaId, metric)));
+      } catch (error) {
+        if (platform !== 'tiktok') throw error;
+        const safeErrorCode = normalizeSafeError(error, platform);
+        if (isFatalTikTokSyncError(safeErrorCode)) throw error;
+        partialErrors.push(safeErrorCode);
+        logger.warn({ platform, stage: 'video_list', safeErrorCode }, 'TikTok video data is unavailable');
+      }
+      if (platform === 'tiktok' && media.length > 0) {
+        await persistSocialMediaItems(connection, media);
+      }
+      for (const item of media) {
+        let mediaMetrics = item.metrics ?? [];
+        if (mediaMetrics.length === 0) {
+          try {
+            mediaMetrics = await adapter.getMediaMetrics(credentials, item.platformMediaId, item.mediaProductType);
+          } catch (error) {
+            if (platform !== 'tiktok') {
+              mediaMetrics = [];
+            } else {
+              const safeErrorCode = normalizeSafeError(error, platform);
+              if (isFatalTikTokSyncError(safeErrorCode)) throw error;
+              partialErrors.push(safeErrorCode);
+              logger.warn({ platform, stage: 'video_metrics', safeErrorCode }, 'TikTok video counters are unavailable');
+            }
+          }
+        }
+        mediaRows.push(...mediaMetrics.map((metric) =>
+          metricRow(connection, 'media', item.platformMediaId, metric),
+        ));
       }
     }
-    if (metricRows.length > 0) {
-      await SocialMetricSnapshotModel.bulkWrite(
-        metricRows.map((row) => ({
-          updateOne: {
-            filter: {
-              connectionId: row.connectionId,
-              scope: row.scope,
-              scopeId: row.scopeId,
-              metricName: row.metricName,
-              periodStart: row.periodStart,
-              periodEnd: row.periodEnd,
-              providerMetricIdentifier: row.providerMetricIdentifier,
-            },
-            update: { $setOnInsert: row },
-            upsert: true,
-          },
-        })),
-        { ordered: false },
-      );
-    }
+    await persistMetricRows(mediaRows);
+    const metricRows = [...accountRows, ...mediaRows];
     logger.info({
       workspaceId,
       connectionId: connection._id.toString(),
       platform,
       snapshotCount: metricRows.length,
     }, 'Social metric snapshots persisted');
+    const profileUpdates = profile ? socialProfileUpdates(profile) : { set: {}, unset: {} };
     await SocialAccountConnectionModel.updateOne(
       { _id: connection._id },
       {
         $set: {
           status: 'CONNECTED',
-          lastSyncedAt: new Date(),
-          accountName: profile.accountName,
-          username: profile.username,
-          accountType: profile.accountType,
-          accountCategory: profile.accountCategory,
-          profileImageUrl: profile.profileImageUrl,
+          ...(partialErrors.length === 0 ? { lastSyncedAt: new Date() } : {}),
+          ...profileUpdates.set,
+          ...(partialErrors.length > 0 ? { lastSafeErrorCode: partialErrors[0] } : {}),
         },
-        $unset: { lastSafeErrorCode: '' },
+        $unset: {
+          ...profileUpdates.unset,
+          ...(partialErrors.length === 0 ? { lastSafeErrorCode: '' } : {}),
+        },
       },
     );
     await SocialSyncRunModel.updateOne(
       { _id: run._id },
-      { $set: { status: 'COMPLETED', completedAt: new Date(), metricsFetched: metricRows.length } },
+      {
+        $set: {
+          status: 'COMPLETED',
+          completedAt: new Date(),
+          metricsFetched: metricRows.length,
+          ...(partialErrors.length > 0 ? { safeErrorCode: partialErrors[0] } : {}),
+        },
+      },
     );
   } catch (error) {
     const safeErrorCode = normalizeSafeError(error, platform);
@@ -683,14 +922,16 @@ async function runSocialSync(workspaceId: string, connectionId: string, actorUse
       ? safeErrorCode === 'YOUTUBE_REAUTH_REQUIRED'
       : platform === 'facebook'
         ? safeErrorCode === 'FACEBOOK_REAUTH_REQUIRED' || safeErrorCode === 'FACEBOOK_PERMISSION_DENIED'
-        : true;
+        : platform === 'tiktok'
+          ? isFatalTikTokSyncError(safeErrorCode)
+          : true;
     await SocialAccountConnectionModel.updateOne(
       { _id: connection._id },
       {
         $set: {
           status: requiresReauthorization
             ? 'REAUTH_REQUIRED'
-            : platform === 'youtube' || platform === 'facebook' ? 'CONNECTED' : 'ERROR',
+            : platform === 'youtube' || platform === 'facebook' || platform === 'tiktok' ? 'CONNECTED' : 'ERROR',
           lastSafeErrorCode: safeErrorCode,
         },
       },
@@ -745,6 +986,240 @@ function metricRow(
     capturedAt,
     providerMetricIdentifier: metric.providerIdentifier,
   };
+}
+
+type PersistableSocialMetric = ReturnType<typeof metricRow>;
+
+function socialProfileUpdates(profile: SocialAccountProfile): {
+  set: Record<string, unknown>;
+  unset: Record<string, string>;
+} {
+  const values: Record<string, unknown> = {
+    accountName: profile.accountName,
+    username: profile.username,
+    accountType: profile.accountType,
+    accountCategory: profile.accountCategory,
+    profileImageUrl: profile.profileImageUrl,
+    platformAccountUnionId: profile.platformAccountUnionId,
+    profileDeepLink: profile.profileDeepLink,
+    bioDescription: profile.bioDescription,
+    isVerified: profile.isVerified,
+  };
+  const set: Record<string, unknown> = {};
+  const unset: Record<string, string> = {};
+  for (const [field, value] of Object.entries(values)) {
+    if (value === undefined) unset[field] = '';
+    else set[field] = value;
+  }
+  return { set, unset };
+}
+
+async function persistMetricRows(rows: PersistableSocialMetric[]) {
+  if (rows.length === 0) return;
+  await SocialMetricSnapshotModel.bulkWrite(
+    rows.map((row) => ({
+      updateOne: {
+        filter: {
+          connectionId: row.connectionId,
+          scope: row.scope,
+          scopeId: row.scopeId,
+          metricName: row.metricName,
+          periodStart: row.periodStart,
+          periodEnd: row.periodEnd,
+          providerMetricIdentifier: row.providerMetricIdentifier,
+        },
+        update: { $setOnInsert: row },
+        upsert: true,
+      },
+    })),
+    { ordered: false },
+  );
+}
+
+async function persistSocialMediaItems(
+  connection: { workspaceId: Types.ObjectId; _id: Types.ObjectId; platform: SocialPlatform },
+  items: SocialMediaItem[],
+) {
+  const observedAt = new Date();
+  await SocialMediaItemModel.bulkWrite(
+    items.map((item) => ({
+      updateOne: {
+        filter: {
+          workspaceId: connection.workspaceId,
+          connectionId: connection._id,
+          platformMediaId: item.platformMediaId,
+        },
+        update: {
+          $set: {
+            workspaceId: connection.workspaceId,
+            connectionId: connection._id,
+            platform: connection.platform,
+            platformMediaId: item.platformMediaId,
+            ...(item.timestamp ? { publishedAt: item.timestamp } : {}),
+            ...(item.title !== undefined ? { title: item.title } : {}),
+            ...(item.description !== undefined ? { description: item.description } : {}),
+            ...(item.shareUrl ? { shareUrl: item.shareUrl } : {}),
+            ...(item.embedUrl ? { embedUrl: item.embedUrl } : {}),
+            ...(item.coverImageUrl ? { coverImageUrl: item.coverImageUrl } : {}),
+            ...(item.coverImageExpiresAt ? { coverImageExpiresAt: item.coverImageExpiresAt } : {}),
+            ...(item.durationSeconds !== undefined ? { durationSeconds: item.durationSeconds } : {}),
+            lastObservedAt: observedAt,
+          },
+          ...(!item.coverImageUrl ? { $unset: { coverImageUrl: '', coverImageExpiresAt: '' } } : {}),
+        },
+        upsert: true,
+      },
+    })),
+    { ordered: false },
+  );
+}
+
+async function withTikTokTokenRetry<T>(
+  connection: { _id: Types.ObjectId; encryptedCredentials: string },
+  credentials: SocialCredentials,
+  operation: (credentials: SocialCredentials) => Promise<T>,
+): Promise<{ value: T; credentials: SocialCredentials }> {
+  try {
+    return { value: await operation(credentials), credentials };
+  } catch (error) {
+    if (normalizeSafeError(error, 'tiktok') !== 'TIKTOK_ACCESS_TOKEN_INVALID') throw error;
+    logger.info({ platform: 'tiktok', stage: 'token_refresh_after_api_rejection' }, 'TikTok access token rejected; refreshing credentials');
+    const refreshed = await refreshTikTokCredentials(connection, credentials, true);
+    return { value: await operation(refreshed), credentials: refreshed };
+  }
+}
+
+async function refreshTikTokCredentials(
+  connection: { _id: Types.ObjectId; encryptedCredentials: string },
+  originalCredentials: SocialCredentials,
+  forceRefresh = false,
+): Promise<SocialCredentials> {
+  const connectionId = connection._id;
+  let credentialCiphertext = connection.encryptedCredentials;
+  let credentials = originalCredentials;
+  const refreshedWithin = (candidate: SocialCredentials) =>
+    candidate.expiresAt && candidate.expiresAt.getTime() > Date.now() + 60_000;
+
+  for (let attempt = 0; attempt < 80; attempt += 1) {
+    const current = await SocialAccountConnectionModel.findById(connectionId)
+      .select('+encryptedCredentials +tokenRefreshLeaseExpiresAt');
+    if (!current || current.status !== 'CONNECTED' || !current.encryptedCredentials) {
+      throw providerError('TIKTOK_REAUTH_REQUIRED');
+    }
+    if (current.encryptedCredentials !== credentialCiphertext) {
+      credentialCiphertext = current.encryptedCredentials;
+      credentials = decryptSocialCredentials(credentialCiphertext);
+      if (refreshedWithin(credentials)) return credentials;
+    }
+    if (refreshedWithin(credentials) && !forceRefresh) return credentials;
+
+    const now = new Date();
+    const refreshLeaseExpiresAt = current.tokenRefreshLeaseExpiresAt instanceof Date
+      ? current.tokenRefreshLeaseExpiresAt
+      : undefined;
+    if (!credentials.refreshToken || !credentials.refreshTokenExpiresAt ||
+      credentials.refreshTokenExpiresAt.getTime() <= now.getTime()) {
+      if (refreshLeaseExpiresAt && refreshLeaseExpiresAt > now) {
+        await new Promise((resolve) => setTimeout(resolve, 200));
+        continue;
+      }
+      const invalidCredentials = await SocialAccountConnectionModel.updateOne(
+        {
+          _id: connectionId,
+          status: 'CONNECTED',
+          encryptedCredentials: credentialCiphertext,
+          $or: [
+            { tokenRefreshLeaseExpiresAt: { $exists: false } },
+            { tokenRefreshLeaseExpiresAt: { $lte: now } },
+          ],
+        },
+        {
+          $set: { status: 'REAUTH_REQUIRED', lastSafeErrorCode: 'TIKTOK_REAUTH_REQUIRED' },
+          $unset: { tokenRefreshLeaseId: '', tokenRefreshLeaseExpiresAt: '' },
+        },
+      );
+      if (invalidCredentials.modifiedCount === 1) throw providerError('TIKTOK_REAUTH_REQUIRED');
+      continue;
+    }
+    const leaseId = randomUUID();
+    const lease = await SocialAccountConnectionModel.findOneAndUpdate(
+      {
+        _id: connectionId,
+        status: 'CONNECTED',
+        encryptedCredentials: credentialCiphertext,
+        $or: [
+          { tokenRefreshLeaseExpiresAt: { $exists: false } },
+          { tokenRefreshLeaseExpiresAt: { $lte: now } },
+        ],
+      },
+      {
+        $set: {
+          tokenRefreshLeaseId: leaseId,
+          tokenRefreshLeaseExpiresAt: new Date(now.getTime() + 30_000),
+        },
+      },
+      { new: true },
+    ).select('+encryptedCredentials');
+
+    if (lease) {
+      try {
+        logger.info({ platform: 'tiktok', stage: 'token_refresh_started' }, 'TikTok token refresh started');
+        const refreshed = await tiktokAdapter.refreshCredentials(credentials);
+        const nextCredentials: SocialCredentials = {
+          ...refreshed,
+          grantedPermissions: refreshed.grantedPermissions ?? credentials.grantedPermissions,
+        };
+        const updateResult = await SocialAccountConnectionModel.updateOne(
+          {
+            _id: connectionId,
+            status: 'CONNECTED',
+            encryptedCredentials: credentialCiphertext,
+            tokenRefreshLeaseId: leaseId,
+          },
+          {
+            $set: {
+              encryptedCredentials: encryptSocialCredentials(nextCredentials),
+              accessTokenExpiresAt: nextCredentials.expiresAt,
+              refreshTokenExpiresAt: nextCredentials.refreshTokenExpiresAt,
+              tokenRefreshedAt: new Date(),
+              grantedPermissions: nextCredentials.grantedPermissions ?? [],
+            },
+            $unset: {
+              tokenRefreshLeaseId: '',
+              tokenRefreshLeaseExpiresAt: '',
+              lastSafeErrorCode: '',
+            },
+          },
+        );
+        if (updateResult.modifiedCount === 1) {
+          logger.info({ platform: 'tiktok', stage: 'token_refresh_committed' }, 'TikTok rotated credentials stored');
+          return nextCredentials;
+        }
+      } catch (error) {
+        const safeErrorCode = normalizeSafeError(error, 'tiktok');
+        const permanentlyInvalid = safeErrorCode === 'TIKTOK_REAUTH_REQUIRED';
+        await SocialAccountConnectionModel.updateOne(
+          { _id: connectionId, tokenRefreshLeaseId: leaseId },
+          {
+            ...(permanentlyInvalid
+              ? { $set: { status: 'REAUTH_REQUIRED', lastSafeErrorCode: safeErrorCode } }
+              : { $set: { lastSafeErrorCode: safeErrorCode } }),
+            $unset: { tokenRefreshLeaseId: '', tokenRefreshLeaseExpiresAt: '' },
+          },
+        );
+        throw error;
+      }
+    }
+
+    await new Promise((resolve) => setTimeout(resolve, 200));
+  }
+  throw providerError('TIKTOK_TOKEN_REFRESH_IN_PROGRESS');
+}
+
+function isFatalTikTokSyncError(code: string): boolean {
+  return code === 'TIKTOK_REAUTH_REQUIRED' ||
+    code === 'TIKTOK_ACCESS_TOKEN_INVALID' ||
+    code === 'TIKTOK_ACCOUNT_IDENTITY_MISMATCH';
 }
 
 async function assertWorkspaceManagementAccess(userId: string, workspaceId: string) {
@@ -822,6 +1297,21 @@ function requireFacebookConfiguration() {
   }
 }
 
+function requireTikTokConfiguration() {
+  if (
+    !env.TIKTOK_CLIENT_KEY ||
+    !env.TIKTOK_CLIENT_SECRET ||
+    !env.TIKTOK_OAUTH_CALLBACK_URL ||
+    !env.SOCIAL_TOKEN_ENCRYPTION_KEY
+  ) {
+    throw new AppError(
+      503,
+      'TIKTOK_CONFIGURATION_MISSING',
+      'TikTok integration requires TIKTOK_CLIENT_KEY, TIKTOK_CLIENT_SECRET, TIKTOK_OAUTH_CALLBACK_URL and SOCIAL_TOKEN_ENCRYPTION_KEY',
+    );
+  }
+}
+
 async function consumeOAuthState(state: string, platform: SocialPlatform) {
   const stateHash = hashToken(state);
   const now = new Date();
@@ -842,6 +1332,7 @@ async function consumeOAuthState(state: string, platform: SocialPlatform) {
 function getAdapter(platform: SocialPlatform): SocialPlatformAdapter {
   if (platform === 'youtube') return youtubeAdapter;
   if (platform === 'facebook') return facebookAdapter;
+  if (platform === 'tiktok') return tiktokAdapter;
   return instagramAdapter;
 }
 

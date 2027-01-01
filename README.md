@@ -433,6 +433,24 @@ The callback verifies the authenticated Facebook identity and discovers only Pag
 
 The initial and manual syncs query the official Page Insights API for daily `page_media_view`, `page_total_media_view_unique`, `page_post_engagements`, `page_follows`, and `page_total_actions` values over a rolling range of up to 90 days. Each metric is requested separately so one unavailable metric does not hide the others. Unique viewers and lifetime follower counts are not added across days; daily media views, engagements, and Page action clicks are shown as separate returned daily totals. Public Page statistics are not substituted for Insights. Meta only provides Page Insights for Pages with at least 100 likes, most data updates about every 24 hours, and historical access is limited to two years. Missing or restricted data is omitted rather than represented as zero.
 
+## TikTok integration configuration
+
+TikTok uses Login Kit and the official Display API. Configure these backend variables in Render; keep the client secret there and do not add it to frontend configuration:
+
+```env
+TIKTOK_CLIENT_KEY=
+TIKTOK_CLIENT_SECRET=
+TIKTOK_OAUTH_CALLBACK_URL=https://tmtr20-web-tracker.onrender.com/api/social/oauth/tiktok/callback
+SOCIAL_TOKEN_ENCRYPTION_KEY=
+FRONTEND_BASE_URL=https://app.example.com
+```
+
+In the TikTok for Developers portal, enable Login Kit and Display API, register the exact HTTPS callback URL, and request only `user.info.basic`, `user.info.profile`, `user.info.stats`, and `video.list`. The web authorization flow uses a server-generated single-use state token and does not add PKCE parameters because the documented web flow does not specify PKCE.
+
+TikTok access and refresh token lifetimes are taken from `expires_in` and `refresh_expires_in`. Refresh tokens rotate; the backend serializes refresh attempts and atomically stores the returned access token and replacement refresh token encrypted with the shared `SOCIAL_TOKEN_ENCRYPTION_KEY`. Reauthorization is required after revoked or expired refresh credentials.
+
+The Display API returns cumulative profile and per-video counters, not daily audience analytics. The dashboard labels these as authorized profile snapshots or cumulative video counters, keeps each video separate, and only calculates a change when two timestamped observations exist. Video cover URLs expire after six hours and are omitted from API responses after expiry until a later sync refreshes them. Missing scopes and unavailable counters are not represented as zero. TikTok account approval and API availability depend on the app's product configuration and TikTok's access review.
+
 For local testing, use `http://localhost:3000/tracker.js` and a real active tracking ID. The external page must be opened from a web server rather than relying on `file://` when testing browser requests.
 
 The tracker automatically sends `session_start` and `page_view`, reuses anonymous visitor/session IDs, detects SPA navigation, and records WhatsApp, phone, email, form, and CTA events. It does not collect form values or passwords. Add `?tmtr20_debug=true` to a test page URL for non-sensitive console diagnostics.

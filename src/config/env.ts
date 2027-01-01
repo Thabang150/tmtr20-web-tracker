@@ -49,6 +49,12 @@ const envSchema = z.object({
     (value) => (value === '' ? undefined : value),
     z.string().url().optional(),
   ),
+  TIKTOK_CLIENT_KEY: optionalString,
+  TIKTOK_CLIENT_SECRET: optionalString,
+  TIKTOK_OAUTH_CALLBACK_URL: z.preprocess(
+    (value) => (value === '' ? undefined : value),
+    z.string().url().optional(),
+  ),
   SOCIAL_TOKEN_ENCRYPTION_KEY: optionalString,
 }).superRefine((configuration, context) => {
   const storageValues = [
@@ -101,8 +107,20 @@ const envSchema = z.object({
       path: ['FACEBOOK_APP_ID'],
     });
   }
+  const tiktokValues = [
+    configuration.TIKTOK_CLIENT_KEY,
+    configuration.TIKTOK_CLIENT_SECRET,
+    configuration.TIKTOK_OAUTH_CALLBACK_URL,
+  ];
+  if (tiktokValues.some(Boolean) && tiktokValues.some((value) => !value)) {
+    context.addIssue({
+      code: z.ZodIssueCode.custom,
+      message: 'TikTok client key, client secret and callback URL must be configured together',
+      path: ['TIKTOK_CLIENT_KEY'],
+    });
+  }
   if (
-    (instagramValues.every(Boolean) || youtubeValues.every(Boolean) || facebookValues.every(Boolean)) &&
+    (instagramValues.every(Boolean) || youtubeValues.every(Boolean) || facebookValues.every(Boolean) || tiktokValues.every(Boolean)) &&
     !configuration.SOCIAL_TOKEN_ENCRYPTION_KEY
   ) {
     context.addIssue({
@@ -112,7 +130,7 @@ const envSchema = z.object({
     });
   }
   const socialIntegrationConfigured =
-    instagramValues.some(Boolean) || youtubeValues.some(Boolean) || facebookValues.some(Boolean);
+    instagramValues.some(Boolean) || youtubeValues.some(Boolean) || facebookValues.some(Boolean) || tiktokValues.some(Boolean);
   if (socialIntegrationConfigured && configuration.SOCIAL_TOKEN_ENCRYPTION_KEY) {
     const encodedKey = configuration.SOCIAL_TOKEN_ENCRYPTION_KEY;
     const key = /^[a-f0-9]{64}$/i.test(encodedKey)
@@ -157,6 +175,17 @@ const envSchema = z.object({
       code: z.ZodIssueCode.custom,
       message: 'FACEBOOK_OAUTH_CALLBACK_URL must use HTTPS in production',
       path: ['FACEBOOK_OAUTH_CALLBACK_URL'],
+    });
+  }
+  if (
+    configuration.NODE_ENV === 'production' &&
+    configuration.TIKTOK_OAUTH_CALLBACK_URL &&
+    new URL(configuration.TIKTOK_OAUTH_CALLBACK_URL).protocol !== 'https:'
+  ) {
+    context.addIssue({
+      code: z.ZodIssueCode.custom,
+      message: 'TIKTOK_OAUTH_CALLBACK_URL must use HTTPS in production',
+      path: ['TIKTOK_OAUTH_CALLBACK_URL'],
     });
   }
 });

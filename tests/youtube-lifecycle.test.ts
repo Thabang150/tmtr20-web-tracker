@@ -12,6 +12,10 @@ process.env.FACEBOOK_APP_ID ??= 'test-facebook-app-id';
 process.env.FACEBOOK_APP_SECRET ??= 'test-facebook-app-secret';
 process.env.FACEBOOK_OAUTH_CALLBACK_URL ??=
   'https://tmtr20-web-tracker.onrender.com/api/social/oauth/facebook/callback';
+process.env.TIKTOK_CLIENT_KEY ??= 'test-tiktok-client-key';
+process.env.TIKTOK_CLIENT_SECRET ??= 'test-tiktok-client-secret';
+process.env.TIKTOK_OAUTH_CALLBACK_URL ??=
+  'https://tmtr20-web-tracker.onrender.com/api/social/oauth/tiktok/callback';
 process.env.SOCIAL_TOKEN_ENCRYPTION_KEY ??=
   '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef';
 process.env.FRONTEND_BASE_URL ??= 'https://app.tmtr20.com';
@@ -478,10 +482,688 @@ test('Social frontend maps providers and selects the callback workspace', async 
   assert.match(panel, /connections\.filter\(\(connection\) => connection\.platform === provider\.id\)/);
   assert.match(panel, /id: 'facebook'/);
   assert.match(panel, /initiateFacebookConnection\(workspaceId\)/);
+  assert.match(panel, /id: 'tiktok'/);
+  assert.match(panel, /initiateTikTokConnection\(workspaceId\)/);
   assert.match(panel, /params\.get\('workspaceId'\)/);
   assert.match(panel, /setWorkspaceId\(callbackWorkspaceId\)/);
   assert.match(websitesPage, /callbackParams\.set\('workspaceId', workspaceId\)/);
   assert.match(websitesPage, /callbackParams\.set\('facebook', facebookResult\)/);
   assert.match(dashboard, /function FacebookInsights/);
   assert.match(metricMap, /page_total_media_view_unique/);
+  assert.match(dashboard, /function TikTokInsights/);
+  assert.match(metricMap, /follower_count:[\s\S]*aggregation: 'latest'/);
+});
+
+test('TikTok Login Kit authorization uses the exact callback, minimal Display API scopes, and random state', async () => {
+  const { TikTokAdapter } = await import('../src/services/tiktok-adapter.js');
+  const authorization = await new TikTokAdapter().createAuthorizationUrl('workspace-id', 'user-id');
+  const url = new URL(authorization.url);
+  assert.equal(url.origin, 'https://www.tiktok.com');
+  assert.equal(url.pathname, '/v2/auth/authorize/');
+  assert.equal(url.searchParams.get('client_key'), process.env.TIKTOK_CLIENT_KEY);
+  assert.equal(url.searchParams.get('response_type'), 'code');
+  assert.equal(url.searchParams.get('redirect_uri'), process.env.TIKTOK_OAUTH_CALLBACK_URL);
+  assert.deepEqual(url.searchParams.get('scope')?.split(','), [
+    'user.info.basic',
+    'user.info.profile',
+    'user.info.stats',
+    'video.list',
+  ]);
+  assert.equal(url.searchParams.get('state'), authorization.state);
+  assert.ok(authorization.state.length >= 40);
+  assert.equal(url.searchParams.has('code_challenge'), false);
+});
+
+test('TikTok exchanges and refreshes tokens using documented expiry values and rotated credentials', async () => {
+  const { TikTokAdapter } = await import('../src/services/tiktok-adapter.js');
+  const adapter = new TikTokAdapter();
+  const originalFetch = globalThis.fetch;
+  const requests: Array<{ url: string; body: URLSearchParams }> = [];
+  globalThis.fetch = async (input, init) => {
+    requests.push({
+      url: String(input),
+      body: new URLSearchParams(String(init?.body ?? '')),
+    });
+    const refresh = requests.length === 2;
+    return new Response(JSON.stringify({
+      data: {
+        access_token: refresh ? 'rotated-access-token' : 'access-token',
+        refresh_token: refresh ? 'rotated-refresh-token' : 'refresh-token',
+        expires_in: refresh ? 3600 : 7200,
+        refresh_expires_in: refresh ? 86_400 : 15_552_000,
+        ...(!refresh ? { open_id: 'tiktok-open-id' } : {}),
+        scope: 'user.info.basic,user.info.profile,user.info.stats,video.list',
+      },
+      error: { code: 'ok', message: '' },
+    }), { status: 200 });
+  };
+  try {
+    const exchanged = await adapter.exchangeCode('one-time-code');
+    assert.equal(requests[0].url, 'https://open.tiktokapis.com/v2/oauth/token/');
+    assert.equal(requests[0].body.get('grant_type'), 'authorization_code');
+    assert.equal(requests[0].body.get('client_key'), process.env.TIKTOK_CLIENT_KEY);
+    assert.equal(requests[0].body.get('client_secret'), process.env.TIKTOK_CLIENT_SECRET);
+    assert.equal(requests[0].body.get('redirect_uri'), process.env.TIKTOK_OAUTH_CALLBACK_URL);
+    assert.equal(exchanged.providerAccountId, 'tiktok-open-id');
+    assert.equal(exchanged.refreshTokenExpiresAt?.getTime(), (exchanged.expiresAt?.getTime() ?? 0) + (15_552_000 - 7200) * 1000);
+    assert.deepEqual(exchanged.grantedPermissions, ['user.info.basic', 'user.info.profile', 'user.info.stats', 'video.list']);
+
+    const refreshed = await adapter.refreshCredentials(exchanged);
+    assert.equal(requests[1].body.get('grant_type'), 'refresh_token');
+    assert.equal(requests[1].body.get('refresh_token'), 'refresh-token');
+    assert.equal(refreshed.accessToken, 'rotated-access-token');
+    assert.equal(refreshed.refreshToken, 'rotated-refresh-token');
+    assert.notEqual(refreshed.refreshToken, exchanged.refreshToken);
+    assert.ok(refreshed.refreshTokenExpiresAt);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test('TikTok profile metrics and video counters omit unavailable fields and preserve cumulative observations', async () => {
+  const { TikTokAdapter } = await import('../src/services/tiktok-adapter.js');
+  const adapter = new TikTokAdapter();
+  const originalFetch = globalThis.fetch;
+  const requestedFields: string[] = [];
+  const requestedBodies: Array<Record<string, unknown>> = [];
+  let videoPage = 0;
+  globalThis.fetch = async (input, init) => {
+    const url = new URL(String(input));
+    if (url.pathname.endsWith('/user/info/')) {
+      const fields = url.searchParams.get('fields') ?? '';
+      requestedFields.push(fields);
+      const user = fields.includes('username')
+        ? { username: 'creator', bio_description: 'Profile bio', is_verified: true }
+        : fields.includes('follower_count')
+          ? { open_id: 'tiktok-open-id', follower_count: 7, likes_count: 0 }
+          : { open_id: 'tiktok-open-id', union_id: 'union-id', display_name: 'Creator', avatar_url: 'https://cdn.example.test/avatar.png' };
+      return new Response(JSON.stringify({ data: { user }, error: { code: 'ok' } }), { status: 200 });
+    }
+    if (url.pathname.endsWith('/video/list/')) {
+      requestedBodies.push(JSON.parse(String(init?.body)) as Record<string, unknown>);
+      videoPage += 1;
+      return new Response(JSON.stringify({
+        data: {
+          videos: videoPage === 1
+            ? [{
+              id: 'video-1',
+              create_time: 1_700_000_000,
+              title: 'First video',
+              share_url: 'https://www.tiktok.com/@creator/video/1',
+              embed_link: 'https://www.tiktok.com/embed/v2/1',
+              cover_image_url: 'https://cdn.example.test/cover.png',
+              view_count: 0,
+              like_count: 4,
+            }]
+            : [{ id: 'video-2', comment_count: 2 }],
+          has_more: videoPage === 1,
+          cursor: 1_700_000_100,
+        },
+        error: { code: 'ok' },
+      }), { status: 200 });
+    }
+    throw new Error(`Unexpected TikTok request ${url.pathname}`);
+  };
+  try {
+    const credentials = {
+      accessToken: 'access-token',
+      providerAccountId: 'tiktok-open-id',
+      grantedPermissions: ['user.info.basic', 'user.info.profile', 'user.info.stats', 'video.list'],
+    };
+    const profile = await adapter.identifyAccount(credentials);
+    assert.equal(profile.platformAccountId, 'tiktok-open-id');
+    assert.equal(profile.platformAccountUnionId, 'union-id');
+    assert.equal(profile.username, 'creator');
+    assert.equal(profile.isVerified, true);
+    assert.ok(requestedFields[0].includes('open_id'));
+    assert.ok(requestedFields[1].includes('profile_deep_link'));
+
+    const profileMetrics = await adapter.getAccountMetrics(credentials, 'tiktok-open-id');
+    assert.deepEqual(profileMetrics.map((metric) => [metric.name, metric.value]), [
+      ['follower_count', 7],
+      ['likes_count', 0],
+    ]);
+    assert.equal(profileMetrics[0].granularity, 'cumulative_observation');
+    assert.ok(profileMetrics[0].periodStart);
+
+    const videos = await adapter.getMedia(credentials, 'tiktok-open-id');
+    assert.equal(videos.length, 2);
+    assert.deepEqual(requestedBodies, [
+      { max_count: 20 },
+      { max_count: 20, cursor: 1_700_000_100 },
+    ]);
+    assert.equal(videos[0].platformMediaId, 'video-1');
+    assert.equal(videos[0].title, 'First video');
+    assert.equal(videos[0].metrics?.find((metric) => metric.name === 'view_count')?.value, 0);
+    assert.equal(videos[0].metrics?.some((metric) => metric.name === 'share_count'), false);
+    assert.ok(videos[0].coverImageExpiresAt);
+    assert.equal(videos[1].metrics?.[0].name, 'comment_count');
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test('TikTok revoked refresh tokens require reauthorization and revocation never puts tokens in a URL', async () => {
+  const { TikTokAdapter } = await import('../src/services/tiktok-adapter.js');
+  const adapter = new TikTokAdapter();
+  const originalFetch = globalThis.fetch;
+  let requestUrl = '';
+  let requestBody = '';
+  globalThis.fetch = async (input, init) => {
+    requestUrl = String(input);
+    requestBody = String(init?.body ?? '');
+    if (requestUrl.endsWith('/oauth/token/')) {
+      return new Response(JSON.stringify({ error: 'invalid_grant' }), { status: 400 });
+    }
+    return new Response(JSON.stringify({ data: {}, error: { code: 'ok' } }), { status: 200 });
+  };
+  try {
+    await assert.rejects(
+      adapter.refreshCredentials({
+        accessToken: 'expired-access-token',
+        refreshToken: 'revoked-refresh-token',
+        refreshTokenExpiresAt: new Date(Date.now() + 60_000),
+      }),
+      (error: unknown) => error instanceof Error && 'code' in error &&
+        (error as Error & { code: string }).code === 'TIKTOK_REAUTH_REQUIRED',
+    );
+    await adapter.revoke({ accessToken: 'private-access-token' });
+    assert.equal(requestUrl, 'https://open.tiktokapis.com/v2/oauth/revoke/');
+    assert.ok(requestBody.includes('private-access-token'));
+    assert.ok(!requestUrl.includes('private-access-token'));
+    assert.ok(!requestUrl.includes('test-tiktok-client-secret'));
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test('TikTok OAuth persists workspace connections, syncs cumulative metrics, reconnects idempotently and preserves history', async () => {
+  const mongoose = await import('mongoose');
+  const { SocialAccountConnectionModel } = await import('../src/models/social-account-connection.model.js');
+  const { SocialMetricSnapshotModel } = await import('../src/models/social-metric-snapshot.model.js');
+  const { SocialMediaItemModel } = await import('../src/models/social-media-item.model.js');
+  const { SocialOAuthStateModel } = await import('../src/models/social-oauth-state.model.js');
+  const { SocialSyncRunModel } = await import('../src/models/social-sync-run.model.js');
+  const { WorkspaceAuditModel } = await import('../src/models/workspace-audit.model.js');
+  const { WorkspaceMembershipModel } = await import('../src/models/workspace-membership.model.js');
+  const { hashToken } = await import('../src/utils/token.utils.js');
+  const socialService = await import('../src/services/social-integration.service.js');
+  const { tiktokCallback } = await import('../src/controllers/social-integration.controller.js');
+  const restore: Array<() => void> = [];
+  const workspaceId = new mongoose.Types.ObjectId();
+  const otherWorkspaceId = new mongoose.Types.ObjectId();
+  const userId = new mongoose.Types.ObjectId();
+  const connectionId = new mongoose.Types.ObjectId();
+  const stateHashes = new Set([
+    hashToken('tiktok-state-one'),
+    hashToken('tiktok-state-two'),
+    hashToken('tiktok-state-no-basic-scope'),
+  ]);
+  const connections = new Map<string, Record<string, unknown>>();
+  const snapshots = new Map<string, Record<string, unknown>>();
+  const mediaItems = new Map<string, Record<string, unknown>>();
+  const syncRuns = new Map<string, Record<string, unknown>>();
+  const connectionUpserts: Array<Record<string, unknown>> = [];
+  const originalFetch = globalThis.fetch;
+  let redirectedUrl = '';
+  let invalidateNextUserInfoRequest = false;
+  let invalidUserInfoResponseSent = false;
+  let tokenRefreshRequests = 0;
+  let currentAccessToken = 'tiktok-private-access-token';
+  let membershipRole: 'OWNER' | 'MEMBER' = 'OWNER';
+  let statsUnavailable = false;
+  let videosUnavailable = false;
+  let rejectPrivateAccessTokens = false;
+  let omitProfileDetails = false;
+  let omitGrantedScope = false;
+  const keyForConnection = (filter: Record<string, unknown>) =>
+    `${String(filter.workspaceId)}:${String(filter.platform)}:${String(filter.platformAccountId)}`;
+
+  globalThis.fetch = async (input, init) => {
+    const url = new URL(String(input));
+    if (url.pathname.endsWith('/oauth/token/')) {
+      const requestBody = new URLSearchParams(String(init?.body ?? ''));
+      if (requestBody.get('grant_type') === 'refresh_token') {
+        tokenRefreshRequests += 1;
+        currentAccessToken = 'tiktok-rotated-access-token';
+        return new Response(JSON.stringify({
+          data: {
+            access_token: 'tiktok-rotated-access-token',
+            refresh_token: 'tiktok-rotated-refresh-token',
+            expires_in: 7200,
+            refresh_expires_in: 15_552_000,
+            scope: 'user.info.basic,user.info.profile,user.info.stats,video.list',
+          },
+          error: { code: 'ok' },
+        }), { status: 200 });
+      }
+      currentAccessToken = 'tiktok-private-access-token';
+      return new Response(JSON.stringify({
+        data: {
+          access_token: 'tiktok-private-access-token',
+          refresh_token: 'tiktok-private-refresh-token',
+          expires_in: 7200,
+          refresh_expires_in: 15_552_000,
+          open_id: 'tiktok-open-id',
+          ...(!omitGrantedScope
+            ? { scope: 'user.info.basic,user.info.profile,user.info.stats,video.list' }
+            : {}),
+        },
+        error: { code: 'ok' },
+      }), { status: 200 });
+    }
+    if (url.pathname.endsWith('/user/info/')) {
+      if (invalidateNextUserInfoRequest) {
+        invalidateNextUserInfoRequest = false;
+        invalidUserInfoResponseSent = true;
+        return new Response(JSON.stringify({
+          data: {},
+          error: { code: 'access_token_invalid', message: 'Access token expired' },
+        }), { status: 401 });
+      }
+      if (
+        rejectPrivateAccessTokens &&
+        new Headers(init?.headers).get('Authorization') === 'Bearer tiktok-private-access-token'
+      ) {
+        return new Response(JSON.stringify({
+          data: {},
+          error: { code: 'access_token_invalid', message: 'Access token expired' },
+        }), { status: 401 });
+      }
+      assert.equal(new Headers(init?.headers).get('Authorization'), `Bearer ${currentAccessToken}`);
+      const fields = url.searchParams.get('fields') ?? '';
+      if (statsUnavailable && fields.includes('follower_count')) {
+        return new Response(JSON.stringify({
+          data: {},
+          error: { code: 'scope_permission_missed', message: 'Statistics are not authorized' },
+        }), { status: 403 });
+      }
+      const user = fields.includes('username')
+        ? omitProfileDetails
+          ? {}
+          : { username: 'creator', profile_deep_link: 'https://www.tiktok.com/@creator', is_verified: true }
+        : fields.includes('follower_count')
+          ? { open_id: 'tiktok-open-id', follower_count: 0, likes_count: 25 }
+          : {
+            open_id: 'tiktok-open-id',
+            union_id: 'tiktok-union-id',
+            display_name: 'Creator account',
+            avatar_url: 'https://cdn.example.test/avatar.png',
+          };
+      return new Response(JSON.stringify({ data: { user }, error: { code: 'ok' } }), { status: 200 });
+    }
+    if (url.pathname.endsWith('/video/list/')) {
+      assert.equal(new Headers(init?.headers).get('Authorization'), `Bearer ${currentAccessToken}`);
+      if (videosUnavailable) {
+        return new Response(JSON.stringify({
+          data: {},
+          error: { code: 'internal_error', message: 'Temporary provider failure' },
+        }), { status: 503 });
+      }
+      return new Response(JSON.stringify({
+        data: {
+          videos: [{
+            id: 'tiktok-video-1',
+            create_time: 1_700_000_000,
+            title: 'Recent video',
+            share_url: 'https://www.tiktok.com/@creator/video/1',
+            embed_link: 'https://www.tiktok.com/embed/v2/1',
+            cover_image_url: 'https://cdn.example.test/video-cover.png',
+            view_count: 0,
+            like_count: 3,
+          }],
+          has_more: false,
+          cursor: 1_700_000_000,
+        },
+        error: { code: 'ok' },
+      }), { status: 200 });
+    }
+    if (url.pathname.endsWith('/oauth/revoke/')) {
+      return new Response(JSON.stringify({ data: {}, error: { code: 'ok' } }), { status: 200 });
+    }
+    throw new Error(`Unexpected TikTok request ${url.pathname}`);
+  };
+
+  replaceMethod(SocialOAuthStateModel, 'findOneAndUpdate', async (filter: Record<string, unknown>) => {
+    assert.equal(filter.platform, 'tiktok');
+    assert.ok(filter.expiresAt);
+    assert.ok(filter.consumedAt);
+    const stateHash = String(filter.stateHash);
+    if (!stateHashes.delete(stateHash)) return null;
+    return { workspaceId, userId };
+  }, restore);
+  replaceMethod(WorkspaceMembershipModel, 'findOne', (filter: Record<string, unknown>) => ({
+    lean: async () => {
+      const allowedRoles = (filter.role as { $in?: string[] } | undefined)?.$in ?? [];
+      return allowedRoles.includes(membershipRole)
+        ? { role: membershipRole, status: 'ACTIVE' }
+        : null;
+    },
+  }), restore);
+  replaceMethod(WorkspaceAuditModel, 'create', async () => ({}), restore);
+  replaceMethod(SocialAccountConnectionModel, 'findOne', (filter: Record<string, unknown>) => {
+    const found = filter.platformAccountId
+      ? connections.get(keyForConnection(filter)) ?? null
+      : [...connections.values()].find((item) =>
+        String(item._id) === String(filter._id) &&
+        String(item.workspaceId) === String(filter.workspaceId),
+      ) ?? null;
+    return {
+      select: async () => found,
+      lean: async () => found,
+    };
+  }, restore);
+  replaceMethod(SocialAccountConnectionModel, 'findOneAndUpdate', (
+    filter: Record<string, unknown>,
+    update: Record<string, unknown>,
+  ) => {
+    if (filter._id && filter.encryptedCredentials) {
+      const existing = [...connections.values()].find((item) =>
+        String(item._id) === String(filter._id),
+      );
+      if (!existing || existing.encryptedCredentials !== filter.encryptedCredentials) {
+        return { select: async () => null };
+      }
+      if (
+        (existing.tokenRefreshLeaseExpiresAt as Date | undefined)?.getTime() > Date.now() &&
+        (update.$set as Record<string, unknown>).tokenRefreshLeaseId
+      ) {
+        return { select: async () => null };
+      }
+      Object.assign(existing, update.$set);
+      return { select: async () => existing };
+    }
+    return (async () => {
+      return (async () => {
+        connectionUpserts.push(filter);
+        const values = update.$set as Record<string, unknown>;
+        await new SocialAccountConnectionModel(values).validate();
+        const key = keyForConnection(filter);
+        const saved = { ...connections.get(key), ...values, _id: connections.get(key)?._id ?? connectionId };
+        for (const field of Object.keys((update.$unset as Record<string, unknown>) ?? {})) {
+          delete saved[field];
+        }
+        connections.set(key, saved);
+        return saved;
+      })();
+    })();
+  }, restore);
+  replaceMethod(SocialAccountConnectionModel, 'findById', (id: string) => ({
+    select: async () => [...connections.values()].find((item) => String(item._id) === String(id)) ?? null,
+  }), restore);
+  replaceMethod(SocialAccountConnectionModel, 'find', (filter: Record<string, unknown>) => ({
+    select() { return this; },
+    sort() { return this; },
+    lean: async () => [...connections.values()]
+      .filter((item) => String(item.workspaceId) === String(filter.workspaceId))
+      .map(({ encryptedCredentials: _encryptedCredentials, ...publicConnection }) => publicConnection),
+  }), restore);
+  replaceMethod(SocialAccountConnectionModel, 'updateOne', async (
+    filter: Record<string, unknown>,
+    update: Record<string, unknown>,
+  ) => {
+    const found = [...connections.values()].find((item) => String(item._id) === String(filter._id));
+    if (
+      !found ||
+      (filter.encryptedCredentials && found.encryptedCredentials !== filter.encryptedCredentials) ||
+      (filter.tokenRefreshLeaseId && found.tokenRefreshLeaseId !== filter.tokenRefreshLeaseId)
+    ) return { modifiedCount: 0 };
+    if (found) {
+      Object.assign(found, update.$set);
+      for (const key of Object.keys((update.$unset as Record<string, unknown>) ?? {})) delete found[key];
+    }
+    return { modifiedCount: found ? 1 : 0 };
+  }, restore);
+  replaceMethod(SocialSyncRunModel, 'findOne', () => ({
+    sort() { return this; },
+    lean: async () => null,
+  }), restore);
+  replaceMethod(SocialSyncRunModel, 'create', async (run: Record<string, unknown>) => {
+    const id = new mongoose.Types.ObjectId();
+    syncRuns.set(id.toString(), { ...run, _id: id });
+    return { _id: id };
+  }, restore);
+  replaceMethod(SocialSyncRunModel, 'updateOne', async (filter: Record<string, unknown>, update: Record<string, unknown>) => {
+    const run = syncRuns.get(String(filter._id));
+    if (run) Object.assign(run, update.$set);
+    return {};
+  }, restore);
+  replaceMethod(SocialMetricSnapshotModel, 'bulkWrite', async (operations: Array<Record<string, unknown>>) => {
+    for (const operation of operations) {
+      const updateOne = operation.updateOne as {
+        filter: Record<string, unknown>;
+        update: { $setOnInsert: Record<string, unknown> };
+      };
+      const row = updateOne.update.$setOnInsert;
+      const key = [
+        row.connectionId,
+        row.scope,
+        row.scopeId,
+        row.metricName,
+        (row.periodStart as Date | undefined)?.toISOString(),
+        (row.periodEnd as Date | undefined)?.toISOString(),
+        row.providerMetricIdentifier,
+      ].join(':');
+      if (!snapshots.has(key)) snapshots.set(key, row);
+    }
+    return {};
+  }, restore);
+  replaceMethod(SocialMetricSnapshotModel, 'find', (filter: Record<string, unknown>) => ({
+    sort() { return this; },
+    lean: async () => [...snapshots.values()].filter((item) =>
+      String(item.workspaceId) === String(filter.workspaceId) &&
+      String(item.connectionId) === String(filter.connectionId),
+    ),
+  }), restore);
+  replaceMethod(SocialMediaItemModel, 'bulkWrite', async (operations: Array<Record<string, unknown>>) => {
+    for (const operation of operations) {
+      const updateOne = operation.updateOne as {
+        filter: Record<string, unknown>;
+        update: { $set: Record<string, unknown> };
+      };
+      const key = `${String(updateOne.filter.connectionId)}:${String(updateOne.filter.platformMediaId)}`;
+      const saved = {
+        ...mediaItems.get(key),
+        ...updateOne.update.$set,
+        _id: mediaItems.get(key)?._id ?? new mongoose.Types.ObjectId(),
+      };
+      mediaItems.set(key, saved);
+    }
+    return {};
+  }, restore);
+  replaceMethod(SocialMediaItemModel, 'find', (filter: Record<string, unknown>) => ({
+    sort() { return this; },
+    lean: async () => [...mediaItems.values()].filter((item) =>
+      String(item.workspaceId) === String(filter.workspaceId) &&
+      String(item.connectionId) === String(filter.connectionId),
+    ),
+  }), restore);
+
+  try {
+    const callbackResponse = {
+      redirect: (url: string) => { redirectedUrl = url; },
+      status: () => callbackResponse,
+      json: () => callbackResponse,
+    };
+    const callbackRequest = (state: string) => ({
+      query: { state, code: 'private-tiktok-authorization-code' },
+    });
+    await tiktokCallback(callbackRequest('tiktok-state-one') as never, callbackResponse as never);
+
+    assert.equal(new URL(redirectedUrl).searchParams.get('tiktok'), 'connected');
+    assert.equal(new URL(redirectedUrl).searchParams.get('workspaceId'), workspaceId.toString());
+    assert.equal(connections.size, 1);
+    const savedConnection = [...connections.values()][0];
+    assert.equal(savedConnection.platform, 'tiktok');
+    assert.equal(savedConnection.platformAccountId, 'tiktok-open-id');
+    assert.equal(savedConnection.platformAccountUnionId, 'tiktok-union-id');
+    assert.equal(savedConnection.status, 'CONNECTED');
+    assert.equal(String(savedConnection.encryptedCredentials).includes('tiktok-private-access-token'), false);
+    const { decryptSocialCredentials } = await import('../src/utils/social-credentials.js');
+    const savedCredentials = decryptSocialCredentials(String(savedConnection.encryptedCredentials));
+    assert.equal(savedCredentials.refreshToken, 'tiktok-private-refresh-token');
+    assert.ok(savedCredentials.refreshTokenExpiresAt);
+
+    const listed = await socialService.listWorkspaceSocialConnections(userId.toString(), workspaceId.toString());
+    assert.equal(listed.length, 1);
+    assert.equal(listed[0].platform, 'tiktok');
+    assert.equal('encryptedCredentials' in listed[0], false);
+    assert.equal((await socialService.listWorkspaceSocialConnections(userId.toString(), otherWorkspaceId.toString())).length, 0);
+
+    const connectionMetrics = await socialService.getWorkspaceSocialMetrics(
+      userId.toString(),
+      workspaceId.toString(),
+      String(savedConnection._id),
+    );
+    assert.deepEqual(connectionMetrics.map((metric) => [metric.scope, metric.metricName, metric.metricValue]), [
+      ['account', 'follower_count', 0],
+      ['account', 'likes_count', 25],
+      ['media', 'view_count', 0],
+      ['media', 'like_count', 3],
+    ]);
+    assert.ok(connectionMetrics.every((metric) => metric.granularity === 'cumulative_observation'));
+
+    omitGrantedScope = true;
+    await tiktokCallback(callbackRequest('tiktok-state-no-basic-scope') as never, callbackResponse as never);
+    assert.equal(new URL(redirectedUrl).searchParams.get('reason'), 'TIKTOK_REQUIRED_SCOPE_MISSING');
+    assert.equal(connections.size, 1);
+    assert.equal(connectionUpserts.length, 1);
+    omitGrantedScope = false;
+
+    invalidateNextUserInfoRequest = true;
+    await socialService.syncSocialConnection(
+      userId.toString(),
+      workspaceId.toString(),
+      String(savedConnection._id),
+    );
+    assert.equal(invalidUserInfoResponseSent, true);
+    assert.equal(tokenRefreshRequests, 1);
+    const rotatedCredentials = decryptSocialCredentials(String(savedConnection.encryptedCredentials));
+    assert.equal(rotatedCredentials.accessToken, 'tiktok-rotated-access-token');
+    assert.equal(rotatedCredentials.refreshToken, 'tiktok-rotated-refresh-token');
+
+    const lastSuccessfulSync = savedConnection.lastSyncedAt;
+    videosUnavailable = true;
+    await socialService.syncSocialConnection(
+      userId.toString(),
+      workspaceId.toString(),
+      String(savedConnection._id),
+    );
+    assert.equal(savedConnection.status, 'CONNECTED');
+    assert.equal(savedConnection.lastSafeErrorCode, 'TIKTOK_PROVIDER_UNAVAILABLE');
+    assert.equal(savedConnection.lastSyncedAt, lastSuccessfulSync);
+    videosUnavailable = false;
+
+    statsUnavailable = true;
+    await socialService.syncSocialConnection(
+      userId.toString(),
+      workspaceId.toString(),
+      String(savedConnection._id),
+    );
+    assert.equal(savedConnection.status, 'CONNECTED');
+    assert.equal(savedConnection.lastSafeErrorCode, 'TIKTOK_SCOPE_NOT_AUTHORIZED');
+    assert.equal(savedConnection.lastSyncedAt, lastSuccessfulSync);
+    assert.equal(mediaItems.size, 1);
+    statsUnavailable = false;
+
+    const storedMedia = await socialService.getWorkspaceSocialMediaItems(
+      userId.toString(),
+      workspaceId.toString(),
+      String(savedConnection._id),
+    );
+    assert.equal(storedMedia.length, 1);
+    assert.equal(storedMedia[0].platformMediaId, 'tiktok-video-1');
+    assert.ok(storedMedia[0].coverImageUrl);
+    await assert.rejects(
+      socialService.getWorkspaceSocialMediaItems(
+        userId.toString(),
+        otherWorkspaceId.toString(),
+        String(savedConnection._id),
+      ),
+      (error: unknown) => error instanceof Error && 'code' in error &&
+        (error as Error & { code: string }).code === 'SOCIAL_CONNECTION_NOT_FOUND',
+    );
+    await assert.rejects(
+      socialService.getWorkspaceSocialMetrics(
+        userId.toString(),
+        otherWorkspaceId.toString(),
+        String(savedConnection._id),
+      ),
+      (error: unknown) => error instanceof Error && 'code' in error &&
+        (error as Error & { code: string }).code === 'SOCIAL_CONNECTION_NOT_FOUND',
+    );
+
+    await tiktokCallback(callbackRequest('tiktok-state-one') as never, callbackResponse as never);
+    assert.equal(new URL(redirectedUrl).searchParams.get('reason'), 'INVALID_OAUTH_STATE');
+    assert.equal(connections.size, 1);
+
+    omitProfileDetails = true;
+    await tiktokCallback(callbackRequest('tiktok-state-two') as never, callbackResponse as never);
+    assert.equal(connections.size, 1);
+    assert.equal(connectionUpserts.length, 2);
+    assert.deepEqual(connectionUpserts[0], connectionUpserts[1]);
+    assert.equal([...connections.values()][0].accountName, 'Creator account');
+    assert.equal([...connections.values()][0].username, undefined);
+    assert.equal([...connections.values()][0].profileDeepLink, undefined);
+    assert.equal([...connections.values()][0].bioDescription, undefined);
+    assert.equal([...connections.values()][0].isVerified, undefined);
+    assert.equal(mediaItems.size, 1);
+    rejectPrivateAccessTokens = true;
+    await Promise.all([
+      socialService.syncSocialConnection(
+        userId.toString(),
+        workspaceId.toString(),
+        String(savedConnection._id),
+      ),
+      socialService.syncSocialConnection(
+        userId.toString(),
+        workspaceId.toString(),
+        String(savedConnection._id),
+      ),
+    ]);
+    rejectPrivateAccessTokens = false;
+    assert.equal(tokenRefreshRequests, 2);
+    const concurrentlyRotatedCredentials = decryptSocialCredentials(
+      String([...connections.values()][0].encryptedCredentials),
+    );
+    assert.equal(concurrentlyRotatedCredentials.accessToken, 'tiktok-rotated-access-token');
+    assert.equal(mediaItems.size, 1);
+
+    membershipRole = 'MEMBER';
+    assert.equal((await socialService.listWorkspaceSocialConnections(userId.toString(), workspaceId.toString())).length, 1);
+    await assert.rejects(
+      socialService.syncSocialConnection(
+        userId.toString(),
+        workspaceId.toString(),
+        String(savedConnection._id),
+      ),
+      (error: unknown) => error instanceof Error && 'code' in error &&
+        (error as Error & { code: string }).code === 'WORKSPACE_PERMISSION_DENIED',
+    );
+    membershipRole = 'OWNER';
+
+    const beforeDisconnect = snapshots.size;
+    await socialService.disconnectSocialConnection(
+      userId.toString(),
+      workspaceId.toString(),
+      String(savedConnection._id),
+    );
+    const disconnectedConnection = [...connections.values()][0];
+    assert.equal(disconnectedConnection.status, 'DISCONNECTED');
+    assert.equal('encryptedCredentials' in disconnectedConnection, false);
+    assert.equal(snapshots.size, beforeDisconnect);
+    assert.equal((await socialService.getWorkspaceSocialMetrics(
+      userId.toString(),
+      workspaceId.toString(),
+      String(savedConnection._id),
+    )).length, beforeDisconnect);
+    assert.equal((await socialService.getWorkspaceSocialMediaItems(
+      userId.toString(),
+      workspaceId.toString(),
+      String(savedConnection._id),
+    )).length, 1);
+  } finally {
+    globalThis.fetch = originalFetch;
+    for (const restoreMethod of restore.reverse()) restoreMethod();
+  }
 });

@@ -434,7 +434,7 @@ test('Facebook callbacks and connections use the shared single-use workspace-sco
   );
   const stateModel = await readFile(new URL('../src/models/social-oauth-state.model.ts', import.meta.url), 'utf8');
   const routes = await readFile(new URL('../src/routes/social.routes.ts', import.meta.url), 'utf8');
-  assert.match(stateModel, /enum: \['instagram', 'youtube', 'facebook'\]/);
+  assert.match(stateModel, /enum: \['instagram', 'youtube', 'facebook', 'tiktok'\]/);
   assert.match(connectionModel, /workspaceId: 1, platform: 1, platformAccountId: 1[\s\S]*unique: true/);
   assert.match(service, /consumeOAuthState\(state, 'facebook'\)/);
   assert.match(service, /platform: 'facebook' as const,[\s\S]*platformAccountId: page\.id/);
