@@ -16,7 +16,7 @@ const socialOAuthStateSchema = new Schema<SocialOAuthState, Model<SocialOAuthSta
     stateHash: { type: String, required: true, unique: true, select: false },
     workspaceId: { type: Schema.Types.ObjectId, ref: 'BusinessWorkspace', required: true },
     userId: { type: Schema.Types.ObjectId, ref: 'User', required: true },
-    platform: { type: String, enum: ['instagram', 'youtube'], required: true },
+    platform: { type: String, enum: ['instagram', 'youtube', 'facebook'], required: true },
     expiresAt: { type: Date, required: true },
     consumedAt: { type: Date },
   },

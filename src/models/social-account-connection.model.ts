@@ -1,7 +1,7 @@
 import { Model, Schema, Types, model } from 'mongoose';
 import type { SocialPlatform } from '../services/social-integration.types.js';
 
-export const SOCIAL_PLATFORMS: SocialPlatform[] = ['instagram', 'youtube'];
+export const SOCIAL_PLATFORMS: SocialPlatform[] = ['instagram', 'youtube', 'facebook'];
 export const SOCIAL_CONNECTION_STATUSES = ['CONNECTED', 'REAUTH_REQUIRED', 'DISCONNECTED', 'ERROR'] as const;
 export type SocialConnectionStatus = (typeof SOCIAL_CONNECTION_STATUSES)[number];
 
@@ -12,6 +12,7 @@ export interface SocialAccountConnection {
   accountName?: string;
   username?: string;
   accountType?: string;
+  accountCategory?: string;
   profileImageUrl?: string;
   encryptedCredentials: string;
   credentialsKeyVersion: number;
@@ -39,6 +40,7 @@ const socialAccountConnectionSchema = new Schema<SocialAccountConnection, Model<
     accountName: { type: String, trim: true, maxlength: 200 },
     username: { type: String, trim: true, maxlength: 200 },
     accountType: { type: String, trim: true, maxlength: 100 },
+    accountCategory: { type: String, trim: true, maxlength: 200 },
     profileImageUrl: { type: String, trim: true, maxlength: 2048 },
     encryptedCredentials: { type: String, required: true, select: false },
     credentialsKeyVersion: { type: Number, required: true, default: 1 },

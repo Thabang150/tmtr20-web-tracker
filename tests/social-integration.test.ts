@@ -5,6 +5,9 @@ import test from 'node:test';
 process.env.YOUTUBE_CLIENT_ID ??= 'test-youtube-client-id';
 process.env.YOUTUBE_CLIENT_SECRET ??= 'test-youtube-client-secret';
 process.env.YOUTUBE_OAUTH_CALLBACK_URL ??= 'https://tmtr20-web-tracker.onrender.com/api/social/oauth/youtube/callback';
+process.env.FACEBOOK_APP_ID ??= 'test-facebook-app-id';
+process.env.FACEBOOK_APP_SECRET ??= 'test-facebook-app-secret';
+process.env.FACEBOOK_OAUTH_CALLBACK_URL ??= 'https://tmtr20-web-tracker.onrender.com/api/social/oauth/facebook/callback';
 process.env.SOCIAL_TOKEN_ENCRYPTION_KEY ??=
   '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef';
 
@@ -298,4 +301,145 @@ test('YouTube OAuth state, workspace roles, duplicate-safe snapshots and histori
   assert.match(service, /async function disconnectSocialConnection[\s\S]*?updateOne\([\s\S]*status: 'DISCONNECTED'[\s\S]*\$unset: \{ encryptedCredentials: '' \}/);
   assert.match(routes, /oauth\/youtube\/callback/);
   assert.match(routes, /social\/youtube\/authorize/);
+});
+
+test('Facebook authorization requests only Page read permissions and uses the configured callback', async () => {
+  const { FacebookAdapter } = await import('../src/services/facebook-adapter.js');
+  const authorization = await new FacebookAdapter().createAuthorizationUrl('workspace-id', 'user-id');
+  const url = new URL(authorization.url);
+  assert.equal(url.origin, 'https://www.facebook.com');
+  assert.equal(url.pathname, '/v27.0/dialog/oauth');
+  assert.equal(url.searchParams.get('redirect_uri'), process.env.FACEBOOK_OAUTH_CALLBACK_URL);
+  assert.deepEqual(url.searchParams.get('scope')?.split(','), [
+    'pages_show_list',
+    'pages_read_engagement',
+    'read_insights',
+  ]);
+  assert.equal(url.searchParams.get('state'), authorization.state);
+  assert.ok(authorization.state.length >= 40);
+});
+
+test('Facebook exchanges the code, verifies identity and retains only granted required permissions', async () => {
+  const { FacebookAdapter } = await import('../src/services/facebook-adapter.js');
+  const originalFetch = globalThis.fetch;
+  const requests: Array<{ url: URL; authorization?: string }> = [];
+  globalThis.fetch = async (input, init) => {
+    const url = new URL(String(input));
+    requests.push({ url, authorization: new Headers(init?.headers).get('Authorization') ?? undefined });
+    if (url.pathname.endsWith('/oauth/access_token') && !url.searchParams.has('grant_type')) {
+      return new Response(JSON.stringify({ access_token: 'short-lived-user-token', expires_in: 3600 }), { status: 200 });
+    }
+    if (url.searchParams.get('grant_type') === 'fb_exchange_token') {
+      return new Response(JSON.stringify({ access_token: 'long-lived-user-token', expires_in: 5_184_000 }), { status: 200 });
+    }
+    if (url.pathname.endsWith('/me/permissions')) {
+      return new Response(JSON.stringify({ data: [
+        { permission: 'pages_show_list', status: 'granted' },
+        { permission: 'pages_read_engagement', status: 'granted' },
+        { permission: 'read_insights', status: 'granted' },
+        { permission: 'email', status: 'declined' },
+      ] }), { status: 200 });
+    }
+    return new Response(JSON.stringify({ id: 'facebook-user-id' }), { status: 200 });
+  };
+  try {
+    const credentials = await new FacebookAdapter().exchangeCode('one-time-code');
+    assert.equal(credentials.accessToken, 'long-lived-user-token');
+    assert.deepEqual(credentials.grantedPermissions, [
+      'pages_show_list',
+      'pages_read_engagement',
+      'read_insights',
+    ]);
+    assert.ok(requests[2].authorization?.includes('long-lived-user-token'));
+    assert.ok(requests[3].authorization?.includes('long-lived-user-token'));
+    assert.equal(requests[0].url.searchParams.get('code'), 'one-time-code');
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test('Facebook Page discovery requires ANALYZE and insights preserve returned dates and zeros', async () => {
+  const { FacebookAdapter } = await import('../src/services/facebook-adapter.js');
+  const adapter = new FacebookAdapter();
+  const originalFetch = globalThis.fetch;
+  let pageTokenRequest: string | undefined;
+  globalThis.fetch = async (input, init) => {
+    const url = new URL(String(input));
+    if (url.pathname.endsWith('/me/accounts')) {
+      return new Response(JSON.stringify({ data: [
+        {
+          id: 'page-with-analyze',
+          name: 'Eligible page',
+          category: 'Community',
+          tasks: ['ANALYZE'],
+          access_token: 'page-token',
+        },
+        {
+          id: 'page-without-analyze',
+          name: 'Ineligible page',
+          tasks: ['MODERATE'],
+          access_token: 'not-persisted',
+        },
+      ] }), { status: 200 });
+    }
+    if (url.pathname.endsWith('/insights') && url.searchParams.get('metric') === 'page_media_view') {
+      pageTokenRequest = new Headers(init?.headers).get('Authorization') ?? undefined;
+      return new Response(JSON.stringify({ data: [{
+        name: 'page_media_view',
+        period: 'day',
+        values: [{ value: 0, end_time: '2026-12-20T08:00:00+0000' }],
+      }] }), { status: 200 });
+    }
+    if (url.pathname.endsWith('/insights')) return new Response(JSON.stringify({ data: [] }), { status: 200 });
+    return new Response(JSON.stringify({ id: 'page-with-analyze', name: 'Eligible page' }), { status: 200 });
+  };
+  try {
+    const pages = await adapter.listEligiblePages({ accessToken: 'user-token' });
+    assert.deepEqual(pages.map((page) => page.id), ['page-with-analyze']);
+    const metrics = await adapter.getAccountMetrics({ accessToken: 'page-token' }, 'page-with-analyze');
+    assert.equal(metrics.length, 1);
+    assert.equal(metrics[0].value, 0);
+    assert.equal(metrics[0].name, 'page_media_view');
+    assert.equal(metrics[0].periodEnd?.toISOString(), '2026-12-20T08:00:00.000Z');
+    assert.equal(metrics[0].periodStart?.toISOString(), '2026-12-19T08:00:00.000Z');
+    assert.ok(metrics[0].providerIdentifier.startsWith('facebook_page_insights.'));
+    assert.ok(pageTokenRequest?.includes('page-token'));
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test('Facebook unavailable insights are reported rather than represented as zero', async () => {
+  const { FacebookAdapter } = await import('../src/services/facebook-adapter.js');
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async () => new Response(JSON.stringify({
+    error: { code: 100, type: 'OAuthException', message: 'not logged' },
+  }), { status: 400 });
+  try {
+    await assert.rejects(
+      new FacebookAdapter().getAccountMetrics({ accessToken: 'page-token' }, 'page-id'),
+      (error: unknown) => error instanceof Error && 'safeCode' in error &&
+        (error as Error & { safeCode: string }).safeCode === 'FACEBOOK_INSIGHTS_UNAVAILABLE',
+    );
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test('Facebook callbacks and connections use the shared single-use workspace-scoped controls', async () => {
+  const service = await readFile(new URL('../src/services/social-integration.service.ts', import.meta.url), 'utf8');
+  const connectionModel = await readFile(
+    new URL('../src/models/social-account-connection.model.ts', import.meta.url),
+    'utf8',
+  );
+  const stateModel = await readFile(new URL('../src/models/social-oauth-state.model.ts', import.meta.url), 'utf8');
+  const routes = await readFile(new URL('../src/routes/social.routes.ts', import.meta.url), 'utf8');
+  assert.match(stateModel, /enum: \['instagram', 'youtube', 'facebook'\]/);
+  assert.match(connectionModel, /workspaceId: 1, platform: 1, platformAccountId: 1[\s\S]*unique: true/);
+  assert.match(service, /consumeOAuthState\(state, 'facebook'\)/);
+  assert.match(service, /platform: 'facebook' as const,[\s\S]*platformAccountId: page\.id/);
+  assert.match(service, /findOneAndUpdate\(filter, update,[\s\S]*upsert: true/);
+  assert.match(service, /runSocialSync\(workspaceId, connection\._id\.toString\(\), userId\)/);
+  assert.match(routes, /oauth\/facebook\/callback/);
+  assert.match(routes, /social\/facebook\/authorize/);
 });

@@ -9,6 +9,7 @@ import { SocialMetricSnapshotModel } from '../models/social-metric-snapshot.mode
 import { SocialSyncRunModel } from '../models/social-sync-run.model.js';
 import { InstagramAdapter } from './instagram-adapter.js';
 import { YouTubeAdapter } from './youtube-adapter.js';
+import { FacebookAdapter } from './facebook-adapter.js';
 import { decryptSocialCredentials, encryptSocialCredentials } from '../utils/social-credentials.js';
 import { hashToken } from '../utils/token.utils.js';
 import { logger } from '../config/logger.js';
@@ -17,6 +18,7 @@ import type { SocialPlatform, SocialPlatformAdapter } from './social-integration
 const STATE_TTL_MS = 10 * 60 * 1000;
 const instagramAdapter = new InstagramAdapter();
 const youtubeAdapter = new YouTubeAdapter();
+const facebookAdapter = new FacebookAdapter();
 
 export async function listWorkspaceSocialConnections(userId: string, workspaceId: string) {
   await assertWorkspaceReadAccess(userId, workspaceId);
@@ -58,6 +60,21 @@ export async function initiateYouTubeConnection(userId: string, workspaceId: str
     expiresAt: new Date(Date.now() + STATE_TTL_MS),
   });
   logger.info({ workspaceId, userId, platform: 'youtube' }, 'YouTube OAuth state created');
+  return { authorizationUrl: authorization.url };
+}
+
+export async function initiateFacebookConnection(userId: string, workspaceId: string) {
+  requireFacebookConfiguration();
+  await assertWorkspaceManagementAccess(userId, workspaceId);
+  const authorization = await facebookAdapter.createAuthorizationUrl(workspaceId, userId);
+  await SocialOAuthStateModel.create({
+    stateHash: hashToken(authorization.state),
+    workspaceId: new Types.ObjectId(workspaceId),
+    userId: new Types.ObjectId(userId),
+    platform: 'facebook',
+    expiresAt: new Date(Date.now() + STATE_TTL_MS),
+  });
+  logger.info({ platform: 'facebook', stage: 'oauth_state_created' }, 'Facebook OAuth state created');
   return { authorizationUrl: authorization.url };
 }
 
@@ -273,6 +290,158 @@ export async function handleYouTubeCallback(state: string, code?: string, provid
   }
 }
 
+export async function handleFacebookCallback(state: string, code?: string, authorizationError?: string) {
+  const stateRecord = await consumeOAuthState(state, 'facebook');
+  const workspaceId = stateRecord.workspaceId.toString();
+  const userId = stateRecord.userId.toString();
+  let callbackStage = 'workspace_permission_check';
+  try {
+    await assertWorkspaceManagementAccess(userId, workspaceId);
+    if (authorizationError) {
+      throw new AppError(400, 'FACEBOOK_AUTHORIZATION_FAILED', 'Facebook authorization was not completed');
+    }
+    if (!code) {
+      throw new AppError(400, 'FACEBOOK_AUTHORIZATION_FAILED', 'Facebook did not return an authorization code');
+    }
+
+    callbackStage = 'token_exchange_and_identity_validation';
+    const userCredentials = await facebookAdapter.exchangeCode(code);
+    logger.info({
+      platform: 'facebook',
+      stage: callbackStage,
+      permissionsVerified: userCredentials.grantedPermissions?.length ?? 0,
+    }, 'Facebook user authorization verified');
+
+    callbackStage = 'page_discovery';
+    const pages = await facebookAdapter.listEligiblePages(userCredentials);
+    if (pages.length === 0) {
+      throw new AppError(
+        400,
+        'FACEBOOK_NO_ANALYZABLE_PAGES',
+        'No Facebook Page with the required ANALYZE task is available',
+      );
+    }
+    logger.info({
+      platform: 'facebook',
+      stage: callbackStage,
+      eligiblePageCount: pages.length,
+    }, 'Facebook Page discovery completed');
+
+    let persistedPageCount = 0;
+    let persistenceFailureCount = 0;
+    for (const page of pages) {
+      try {
+        callbackStage = 'page_identity_validation';
+        const pageCredentials = {
+          accessToken: page.accessToken,
+          grantedPermissions: userCredentials.grantedPermissions ?? [],
+          ...(page.expiresAt ? { expiresAt: page.expiresAt } : {}),
+        };
+        const profile = await facebookAdapter.identifyAccount(pageCredentials);
+        if (profile.platformAccountId !== page.id) {
+          throw providerError('FACEBOOK_PAGE_IDENTITY_MISMATCH');
+        }
+
+        callbackStage = 'connection_persistence';
+        const now = new Date();
+        const encryptedCredentials = encryptSocialCredentials({
+          accessToken: page.accessToken,
+          ...(page.expiresAt ? { expiresAt: page.expiresAt } : {}),
+        });
+        const filter = {
+          workspaceId: stateRecord.workspaceId,
+          platform: 'facebook' as const,
+          platformAccountId: page.id,
+        };
+        const update = {
+          $set: {
+            ...filter,
+            accountName: profile.accountName ?? page.name,
+            accountType: 'PAGE',
+            accountCategory: profile.accountCategory ?? page.category,
+            profileImageUrl: profile.profileImageUrl ?? page.profileImageUrl,
+            encryptedCredentials,
+            credentialsKeyVersion: 1,
+            grantedPermissions: userCredentials.grantedPermissions ?? [],
+            requestedPermissions: ['pages_show_list', 'pages_read_engagement', 'read_insights'],
+            verifiedPermissions: userCredentials.grantedPermissions ?? [],
+            status: 'CONNECTED' as const,
+            accessTokenExpiresAt: page.expiresAt,
+            lastConnectedAt: now,
+            tokenIssuedAt: now,
+          },
+          $unset: { disconnectedAt: '', lastSafeErrorCode: '' },
+        };
+        const existing = await SocialAccountConnectionModel.findOne(filter).select('_id').lean();
+        let connection;
+        try {
+          connection = await SocialAccountConnectionModel.findOneAndUpdate(filter, update, {
+            upsert: true,
+            new: true,
+          });
+        } catch (error) {
+          if (!isDuplicateKeyError(error)) throw error;
+          connection = await SocialAccountConnectionModel.findOneAndUpdate(filter, update, { new: true });
+          if (!connection) throw error;
+        }
+        persistedPageCount += 1;
+        logger.info({
+          platform: 'facebook',
+          stage: callbackStage,
+          updatedExisting: Boolean(existing),
+        }, 'Facebook Page connection persisted');
+        await auditWorkspace(stateRecord.workspaceId, stateRecord.userId, 'SOCIAL_CONNECTION_CONNECTED', {
+          platform: 'facebook',
+          connectionId: connection._id.toString(),
+        });
+
+        callbackStage = 'initial_sync';
+        try {
+          await runSocialSync(workspaceId, connection._id.toString(), userId);
+        } catch (error) {
+          logger.warn({
+            platform: 'facebook',
+            stage: callbackStage,
+            safeErrorCode: normalizeSafeError(error, 'facebook'),
+          }, 'Initial Facebook Page sync failed; connection remains available');
+        }
+      } catch (error) {
+        if (callbackStage === 'connection_persistence') persistenceFailureCount += 1;
+        logger.error({
+          platform: 'facebook',
+          stage: callbackStage,
+          safeErrorCode: normalizeSafeError(error, 'facebook'),
+          ...safePersistenceErrorDetails(error),
+        }, 'Facebook Page connection could not be completed');
+      }
+    }
+
+    if (persistedPageCount === 0) {
+      const errorCode = persistenceFailureCount > 0
+        ? 'FACEBOOK_CONNECTION_PERSIST_FAILED'
+        : 'FACEBOOK_PAGE_VALIDATION_FAILED';
+      throw new AppError(502, errorCode, 'Facebook Page connections could not be completed');
+    }
+    logger.info({
+      platform: 'facebook',
+      stage: 'connection_persistence',
+      persistedPageCount,
+    }, 'Facebook Pages connected to workspace');
+    return { workspaceId, connectedPageCount: persistedPageCount };
+  } catch (error) {
+    logger.warn({
+      platform: 'facebook',
+      stage: callbackStage,
+      safeErrorCode: normalizeSafeError(error, 'facebook'),
+      ...safePersistenceErrorDetails(error),
+    }, 'Facebook OAuth callback did not complete');
+    if (error instanceof Error) {
+      Object.assign(error, { workspaceId });
+    }
+    throw error;
+  }
+}
+
 export async function syncSocialConnection(userId: string, workspaceId: string, connectionId: string) {
   await assertWorkspaceManagementAccess(userId, workspaceId);
   const connection = await SocialAccountConnectionModel.findOne({
@@ -340,8 +509,9 @@ async function runSocialSync(workspaceId: string, connectionId: string, actorUse
   }
   const platform = connection.platform;
   const adapter = getAdapter(platform);
-  if (platform === 'youtube' && connection.status !== 'CONNECTED') {
-    throw new AppError(409, 'YOUTUBE_REAUTH_REQUIRED', 'Reconnect YouTube before syncing this channel');
+  if ((platform === 'youtube' || platform === 'facebook') && connection.status !== 'CONNECTED') {
+    const code = platform === 'youtube' ? 'YOUTUBE_REAUTH_REQUIRED' : 'FACEBOOK_REAUTH_REQUIRED';
+    throw new AppError(409, code, `Reconnect ${platform === 'youtube' ? 'YouTube' : 'Facebook'} before syncing`);
   }
   const activeRun = await SocialSyncRunModel.findOne({
     connectionId: connection._id,
@@ -393,7 +563,7 @@ async function runSocialSync(workspaceId: string, connectionId: string, actorUse
           },
         );
         logger.info({ workspaceId, connectionId: connection._id.toString() }, 'YouTube access token refreshed');
-      } else {
+      } else if (platform === 'instagram') {
         if (expiresAt <= new Date()) {
           await SocialAccountConnectionModel.updateOne(
             { _id: connection._id },
@@ -420,17 +590,26 @@ async function runSocialSync(workspaceId: string, connectionId: string, actorUse
             },
           },
         );
+      } else {
+        await SocialAccountConnectionModel.updateOne(
+          { _id: connection._id },
+          { $set: { status: 'REAUTH_REQUIRED', lastSafeErrorCode: 'FACEBOOK_REAUTH_REQUIRED' } },
+        );
+        throw providerError('FACEBOOK_REAUTH_REQUIRED');
       }
     }
     const profile = await adapter.identifyAccount(credentials);
     if (profile.platformAccountId !== connection.platformAccountId) {
-      throw providerError(platform === 'youtube' ? 'YOUTUBE_CHANNEL_CHANGED' : 'SOCIAL_ACCOUNT_CHANGED');
+      const changedCode = platform === 'youtube'
+        ? 'YOUTUBE_CHANNEL_CHANGED'
+        : platform === 'facebook' ? 'FACEBOOK_PAGE_CHANGED' : 'SOCIAL_ACCOUNT_CHANGED';
+      throw providerError(changedCode);
     }
     logger.info({
       workspaceId,
       connectionId: connection._id.toString(),
       platform,
-      platformAccountId: profile.platformAccountId,
+      ...(platform === 'facebook' ? {} : { platformAccountId: profile.platformAccountId }),
     }, 'Social account identity verified for sync');
     const accountMetrics = await adapter.getAccountMetrics(credentials, profile.platformAccountId);
     logger.info({
@@ -488,6 +667,7 @@ async function runSocialSync(workspaceId: string, connectionId: string, actorUse
           accountName: profile.accountName,
           username: profile.username,
           accountType: profile.accountType,
+          accountCategory: profile.accountCategory,
           profileImageUrl: profile.profileImageUrl,
         },
         $unset: { lastSafeErrorCode: '' },
@@ -501,12 +681,16 @@ async function runSocialSync(workspaceId: string, connectionId: string, actorUse
     const safeErrorCode = normalizeSafeError(error, platform);
     const requiresReauthorization = platform === 'youtube'
       ? safeErrorCode === 'YOUTUBE_REAUTH_REQUIRED'
-      : true;
+      : platform === 'facebook'
+        ? safeErrorCode === 'FACEBOOK_REAUTH_REQUIRED' || safeErrorCode === 'FACEBOOK_PERMISSION_DENIED'
+        : true;
     await SocialAccountConnectionModel.updateOne(
       { _id: connection._id },
       {
         $set: {
-          status: requiresReauthorization ? 'REAUTH_REQUIRED' : platform === 'youtube' ? 'CONNECTED' : 'ERROR',
+          status: requiresReauthorization
+            ? 'REAUTH_REQUIRED'
+            : platform === 'youtube' || platform === 'facebook' ? 'CONNECTED' : 'ERROR',
           lastSafeErrorCode: safeErrorCode,
         },
       },
@@ -623,6 +807,21 @@ function requireYouTubeConfiguration() {
   }
 }
 
+function requireFacebookConfiguration() {
+  if (
+    !env.FACEBOOK_APP_ID ||
+    !env.FACEBOOK_APP_SECRET ||
+    !env.FACEBOOK_OAUTH_CALLBACK_URL ||
+    !env.SOCIAL_TOKEN_ENCRYPTION_KEY
+  ) {
+    throw new AppError(
+      503,
+      'FACEBOOK_CONFIGURATION_MISSING',
+      'Facebook integration requires FACEBOOK_APP_ID, FACEBOOK_APP_SECRET, FACEBOOK_OAUTH_CALLBACK_URL and SOCIAL_TOKEN_ENCRYPTION_KEY',
+    );
+  }
+}
+
 async function consumeOAuthState(state: string, platform: SocialPlatform) {
   const stateHash = hashToken(state);
   const now = new Date();
@@ -641,12 +840,14 @@ async function consumeOAuthState(state: string, platform: SocialPlatform) {
 }
 
 function getAdapter(platform: SocialPlatform): SocialPlatformAdapter {
-  return platform === 'youtube' ? youtubeAdapter : instagramAdapter;
+  if (platform === 'youtube') return youtubeAdapter;
+  if (platform === 'facebook') return facebookAdapter;
+  return instagramAdapter;
 }
 
 function providerError(code: string): Error & { code: string } {
-  const error = new Error('YouTube API request failed') as Error & { code: string };
-  error.name = 'YouTubeProviderError';
+  const error = new Error('Social provider request failed') as Error & { code: string };
+  error.name = 'SocialProviderError';
   error.code = code;
   return error;
 }
@@ -667,6 +868,10 @@ function youtubeErrorMessage(code: string): string {
 }
 
 function normalizeSafeError(error: unknown, platform: SocialPlatform = 'instagram'): string {
+  if (platform === 'facebook' && error && typeof error === 'object' && 'code' in error) {
+    const errorCode = String((error as { code?: unknown }).code ?? '');
+    if (/^[A-Z0-9_]{1,100}$/.test(errorCode)) return errorCode;
+  }
   const adapter = getAdapter(platform);
   const normalized = adapter.normalizeError(error).code;
   if (/^[A-Z0-9_]{1,100}$/.test(normalized)) return normalized;
@@ -674,7 +879,13 @@ function normalizeSafeError(error: unknown, platform: SocialPlatform = 'instagra
     const code = String((error as { code?: unknown }).code ?? '');
     if (/^[A-Z0-9_]{1,100}$/.test(code)) return code;
   }
-  return platform === 'youtube' ? 'YOUTUBE_API_ERROR' : 'INSTAGRAM_API_ERROR';
+  if (platform === 'youtube') return 'YOUTUBE_API_ERROR';
+  return platform === 'facebook' ? 'FACEBOOK_GRAPH_API_ERROR' : 'INSTAGRAM_API_ERROR';
+}
+
+function isDuplicateKeyError(error: unknown): boolean {
+  return Boolean(error && typeof error === 'object' && 'code' in error &&
+    (error as { code?: unknown }).code === 11000);
 }
 
 function safePersistenceErrorDetails(error: unknown): Record<string, unknown> {

@@ -415,6 +415,24 @@ In Google Cloud Console:
 
 The integration identifies a channel through the authenticated account. For safety, an account returning multiple accessible channels is not connected because this v1 flow does not provide channel selection. Public channel statistics are retrieved separately from private channel Analytics. Analytics uses a recent complete daily range and omits metrics not returned by YouTube; API reporting delays and channel eligibility can affect availability.
 
+## Facebook Pages integration configuration
+
+Facebook Pages uses Facebook Login and the Pages API v27.0. Configure a Facebook app ID and secret, the exact callback URL below, and the existing shared social token encryption key in the backend environment:
+
+```env
+FACEBOOK_APP_ID=
+FACEBOOK_APP_SECRET=
+FACEBOOK_OAUTH_CALLBACK_URL=https://tmtr20-web-tracker.onrender.com/api/social/oauth/facebook/callback
+SOCIAL_TOKEN_ENCRYPTION_KEY=
+FRONTEND_BASE_URL=https://app.example.com
+```
+
+In the Meta Developer App, enable Facebook Login, register the callback URL as a valid OAuth redirect URI, and request only `pages_show_list`, `pages_read_engagement`, and `read_insights`. The app must have the access level required for the Pages it will serve. Use a Facebook Login app with these permissions; Instagram Login credentials are not assumed to be interchangeable.
+
+The callback verifies the authenticated Facebook identity and discovers only Pages where the user has the `ANALYZE` task. Each eligible Page is stored as a separate workspace-scoped connection, with its Page access token encrypted using `SOCIAL_TOKEN_ENCRYPTION_KEY`. Reconnecting the same Page updates its existing connection; disconnecting removes its stored credential but leaves historical snapshots intact. The user access token used to discover Pages is not persisted. Facebook Page tokens are not refreshed by this integration; expired or revoked access requires reconnecting.
+
+The initial and manual syncs query the official Page Insights API for daily `page_media_view`, `page_total_media_view_unique`, `page_post_engagements`, `page_follows`, and `page_total_actions` values over a rolling range of up to 90 days. Each metric is requested separately so one unavailable metric does not hide the others. Unique viewers and lifetime follower counts are not added across days; daily media views, engagements, and Page action clicks are shown as separate returned daily totals. Public Page statistics are not substituted for Insights. Meta only provides Page Insights for Pages with at least 100 likes, most data updates about every 24 hours, and historical access is limited to two years. Missing or restricted data is omitted rather than represented as zero.
+
 For local testing, use `http://localhost:3000/tracker.js` and a real active tracking ID. The external page must be opened from a web server rather than relying on `file://` when testing browser requests.
 
 The tracker automatically sends `session_start` and `page_view`, reuses anonymous visitor/session IDs, detects SPA navigation, and records WhatsApp, phone, email, form, and CTA events. It does not collect form values or passwords. Add `?tmtr20_debug=true` to a test page URL for non-sensitive console diagnostics.

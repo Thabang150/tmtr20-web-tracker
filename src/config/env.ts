@@ -43,6 +43,12 @@ const envSchema = z.object({
     (value) => (value === '' ? undefined : value),
     z.string().url().optional(),
   ),
+  FACEBOOK_APP_ID: optionalString,
+  FACEBOOK_APP_SECRET: optionalString,
+  FACEBOOK_OAUTH_CALLBACK_URL: z.preprocess(
+    (value) => (value === '' ? undefined : value),
+    z.string().url().optional(),
+  ),
   SOCIAL_TOKEN_ENCRYPTION_KEY: optionalString,
 }).superRefine((configuration, context) => {
   const storageValues = [
@@ -83,14 +89,30 @@ const envSchema = z.object({
       path: ['YOUTUBE_CLIENT_ID'],
     });
   }
-  if ((instagramValues.every(Boolean) || youtubeValues.every(Boolean)) && !configuration.SOCIAL_TOKEN_ENCRYPTION_KEY) {
+  const facebookValues = [
+    configuration.FACEBOOK_APP_ID,
+    configuration.FACEBOOK_APP_SECRET,
+    configuration.FACEBOOK_OAUTH_CALLBACK_URL,
+  ];
+  if (facebookValues.some(Boolean) && facebookValues.some((value) => !value)) {
+    context.addIssue({
+      code: z.ZodIssueCode.custom,
+      message: 'Facebook app ID, app secret and callback URL must be configured together',
+      path: ['FACEBOOK_APP_ID'],
+    });
+  }
+  if (
+    (instagramValues.every(Boolean) || youtubeValues.every(Boolean) || facebookValues.every(Boolean)) &&
+    !configuration.SOCIAL_TOKEN_ENCRYPTION_KEY
+  ) {
     context.addIssue({
       code: z.ZodIssueCode.custom,
       message: 'SOCIAL_TOKEN_ENCRYPTION_KEY is required when a social integration is configured',
       path: ['SOCIAL_TOKEN_ENCRYPTION_KEY'],
     });
   }
-  const socialIntegrationConfigured = instagramValues.some(Boolean) || youtubeValues.some(Boolean);
+  const socialIntegrationConfigured =
+    instagramValues.some(Boolean) || youtubeValues.some(Boolean) || facebookValues.some(Boolean);
   if (socialIntegrationConfigured && configuration.SOCIAL_TOKEN_ENCRYPTION_KEY) {
     const encodedKey = configuration.SOCIAL_TOKEN_ENCRYPTION_KEY;
     const key = /^[a-f0-9]{64}$/i.test(encodedKey)
@@ -124,6 +146,17 @@ const envSchema = z.object({
       code: z.ZodIssueCode.custom,
       message: 'YOUTUBE_OAUTH_CALLBACK_URL must use HTTPS in production',
       path: ['YOUTUBE_OAUTH_CALLBACK_URL'],
+    });
+  }
+  if (
+    configuration.NODE_ENV === 'production' &&
+    configuration.FACEBOOK_OAUTH_CALLBACK_URL &&
+    new URL(configuration.FACEBOOK_OAUTH_CALLBACK_URL).protocol !== 'https:'
+  ) {
+    context.addIssue({
+      code: z.ZodIssueCode.custom,
+      message: 'FACEBOOK_OAUTH_CALLBACK_URL must use HTTPS in production',
+      path: ['FACEBOOK_OAUTH_CALLBACK_URL'],
     });
   }
 });

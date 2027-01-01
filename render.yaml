@@ -52,6 +52,12 @@ services:
         sync: false
       - key: YOUTUBE_OAUTH_CALLBACK_URL
         value: https://tmtr20-web-tracker.onrender.com/api/social/oauth/youtube/callback
+      - key: FACEBOOK_APP_ID
+        sync: false
+      - key: FACEBOOK_APP_SECRET
+        sync: false
+      - key: FACEBOOK_OAUTH_CALLBACK_URL
+        sync: false
       - key: SOCIAL_TOKEN_ENCRYPTION_KEY
         sync: false
       - key: RESEND_API_KEY

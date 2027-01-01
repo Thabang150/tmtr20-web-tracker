@@ -6,10 +6,12 @@ export const socialRouter = Router();
 
 socialRouter.get('/oauth/instagram/callback', socialController.instagramCallback);
 socialRouter.get('/oauth/youtube/callback', socialController.youtubeCallback);
+socialRouter.get('/oauth/facebook/callback', socialController.facebookCallback);
 socialRouter.use(requireAuth);
 socialRouter.get('/workspaces/:id/social/connections', socialController.listConnections);
 socialRouter.post('/workspaces/:id/social/instagram/authorize', socialController.initiateInstagram);
 socialRouter.post('/workspaces/:id/social/youtube/authorize', socialController.initiateYouTube);
+socialRouter.post('/workspaces/:id/social/facebook/authorize', socialController.initiateFacebook);
 socialRouter.post('/workspaces/:id/social/connections/:connectionId/sync', socialController.syncConnection);
 socialRouter.get('/workspaces/:id/social/connections/:connectionId/metrics', socialController.connectionMetrics);
 socialRouter.delete('/workspaces/:id/social/connections/:connectionId', socialController.disconnectConnection);

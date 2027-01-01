@@ -31,6 +31,15 @@ export const initiateYouTube: RequestHandler = async (request, response, next) =
   }
 };
 
+export const initiateFacebook: RequestHandler = async (request, response, next) => {
+  try {
+    const data = await socialService.initiateFacebookConnection(requireUserId(request), getWorkspaceId(request));
+    response.json({ success: true, data, message: 'Facebook authorization prepared' });
+  } catch (error) {
+    next(error);
+  }
+};
+
 export const instagramCallback: RequestHandler = async (request, response, next) => {
   try {
     const state = typeof request.query.state === 'string' ? request.query.state : '';
@@ -61,6 +70,30 @@ export const youtubeCallback: RequestHandler = async (request, response) => {
     const code = error instanceof AppError ? error.code : 'YOUTUBE_CONNECTION_FAILED';
     logger.warn({ safeErrorCode: code }, 'YouTube OAuth callback did not complete');
     redirectToFrontend(response, `youtube=error&reason=${encodeURIComponent(code)}`, 'YouTube');
+  }
+};
+
+export const facebookCallback: RequestHandler = async (request, response) => {
+  try {
+    const state = typeof request.query.state === 'string' ? request.query.state : '';
+    if (!state) throw new AppError(400, 'INVALID_OAUTH_STATE', 'OAuth state is missing');
+    const code = typeof request.query.code === 'string' ? request.query.code : undefined;
+    const providerError = typeof request.query.error === 'string' ? request.query.error : undefined;
+    const result = await socialService.handleFacebookCallback(state, code, providerError);
+    redirectToFrontend(
+      response,
+      `facebook=connected&workspaceId=${encodeURIComponent(result.workspaceId)}`,
+      'Facebook',
+    );
+  } catch (error) {
+    const code = error instanceof AppError ? error.code : 'FACEBOOK_CONNECTION_FAILED';
+    const workspaceId = error && typeof error === 'object' && 'workspaceId' in error &&
+      typeof (error as { workspaceId?: unknown }).workspaceId === 'string'
+      ? (error as { workspaceId: string }).workspaceId
+      : undefined;
+    logger.warn({ safeErrorCode: code }, 'Facebook OAuth callback did not complete');
+    const workspaceContext = workspaceId ? `&workspaceId=${encodeURIComponent(workspaceId)}` : '';
+    redirectToFrontend(response, `facebook=error&reason=${encodeURIComponent(code)}${workspaceContext}`, 'Facebook');
   }
 };
 

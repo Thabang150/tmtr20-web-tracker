@@ -1,4 +1,4 @@
-export type SocialPlatform = 'instagram' | 'youtube';
+export type SocialPlatform = 'instagram' | 'youtube' | 'facebook';
 
 export type SocialAuthorizationUrl = {
   url: string;
@@ -17,6 +17,7 @@ export type SocialAccountProfile = {
   accountName?: string;
   username?: string;
   accountType?: string;
+  accountCategory?: string;
   profileImageUrl?: string;
   publicMetrics?: SocialMetric[];
 };
