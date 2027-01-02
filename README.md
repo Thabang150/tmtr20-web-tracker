@@ -451,6 +451,24 @@ TikTok access and refresh token lifetimes are taken from `expires_in` and `refre
 
 The Display API returns cumulative profile and per-video counters, not daily audience analytics. The dashboard labels these as authorized profile snapshots or cumulative video counters, keeps each video separate, and only calculates a change when two timestamped observations exist. Video cover URLs expire after six hours and are omitted from API responses after expiry until a later sync refreshes them. Missing scopes and unavailable counters are not represented as zero. TikTok account approval and API availability depend on the app's product configuration and TikTok's access review.
 
+## LinkedIn integration configuration
+
+LinkedIn uses OAuth 2.0 and OpenID Connect for member identity. Configure the client credentials and exact callback URL in Render; the shared token encryption key remains server-only:
+
+```env
+LINKEDIN_CLIENT_ID=
+LINKEDIN_CLIENT_SECRET=
+LINKEDIN_OAUTH_CALLBACK_URL=https://tmtr20-web-tracker.onrender.com/api/social/oauth/linkedin/callback
+SOCIAL_TOKEN_ENCRYPTION_KEY=
+FRONTEND_BASE_URL=https://app.tmtr20.com
+```
+
+The default request is limited to `openid profile`; it does not grant analytics or organization access. After LinkedIn approves the Community Management API product and each needed permission, configure only those approved scopes in `LINKEDIN_ADDITIONAL_SCOPES`. Supported additions are `r_organization_social`, `r_organization_followers`, `rw_organization_admin`, `r_member_profileAnalytics`, and `r_member_postAnalytics`. `rw_organization_admin` is required by LinkedIn's current organization discovery/reporting endpoints and has broader LinkedIn privileges, but this integration only issues read requests and implements no publishing or management actions. Do not configure any `w_*` scope.
+
+When Community Management scopes are enabled, set `LINKEDIN_API_VERSION` to a currently supported `YYYYMM` release. LinkedIn publishes versioned Marketing APIs monthly; the current official documentation lists `202611`. OAuth and OpenID Connect remain available without a Marketing API version. Programmatic refresh tokens are only issued to approved Marketing Developer Platform partners; the integration stores and uses a refresh token only when LinkedIn actually returns one. Otherwise, the member must reconnect after the access token expires.
+
+LinkedIn sync stores only metrics returned by the API, with provider identifiers and metric periods. Organization reporting snapshots expire after one year; member analytics snapshots expire after 48 hours. Organization name and vanity metadata is isolated in a TTL collection and expires after 30 days. Authenticated-member name/photo storage is disclosed beside the Connect action; disconnect deletes those fields, organization records and metric snapshots. Company post text and publication timestamps are not stored. Organization post metrics and daily statistics depend on approved permissions and company administrator access. Each sync processes up to five company pages, prioritizing pages with the oldest sync to stay within LinkedIn Development-tier limits. LinkedIn does not document an OAuth token-revocation endpoint for this flow, so members may also revoke the app in LinkedIn account settings.
+
 For local testing, use `http://localhost:3000/tracker.js` and a real active tracking ID. The external page must be opened from a web server rather than relying on `file://` when testing browser requests.
 
 The tracker automatically sends `session_start` and `page_view`, reuses anonymous visitor/session IDs, detects SPA navigation, and records WhatsApp, phone, email, form, and CTA events. It does not collect form values or passwords. Add `?tmtr20_debug=true` to a test page URL for non-sensitive console diagnostics.

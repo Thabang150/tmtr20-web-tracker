@@ -49,6 +49,15 @@ export const initiateTikTok: RequestHandler = async (request, response, next) =>
   }
 };
 
+export const initiateLinkedIn: RequestHandler = async (request, response, next) => {
+  try {
+    const data = await socialService.initiateLinkedInConnection(requireUserId(request), getWorkspaceId(request));
+    response.json({ success: true, data, message: 'LinkedIn authorization prepared' });
+  } catch (error) {
+    next(error);
+  }
+};
+
 export const instagramCallback: RequestHandler = async (request, response, next) => {
   try {
     const state = typeof request.query.state === 'string' ? request.query.state : '';
@@ -130,6 +139,36 @@ export const tiktokCallback: RequestHandler = async (request, response) => {
   }
 };
 
+export const linkedInCallback: RequestHandler = async (request, response) => {
+  try {
+    const state = typeof request.query.state === 'string' ? request.query.state : '';
+    if (!state) throw new AppError(400, 'INVALID_OAUTH_STATE', 'OAuth state is missing');
+    const code = typeof request.query.code === 'string' ? request.query.code : undefined;
+    const providerError = typeof request.query.error === 'string' ? request.query.error : undefined;
+    const connection = await socialService.handleLinkedInCallback(state, code, providerError);
+    redirectToFrontend(
+      response,
+      `linkedin=connected&workspaceId=${encodeURIComponent(connection.workspaceId.toString())}`,
+      'LinkedIn',
+      '/settings/marketing-integrations',
+    );
+  } catch (error) {
+    const code = error instanceof AppError ? error.code : 'LINKEDIN_CONNECTION_FAILED';
+    const workspaceId = error && typeof error === 'object' && 'workspaceId' in error &&
+      typeof (error as { workspaceId?: unknown }).workspaceId === 'string'
+      ? (error as { workspaceId: string }).workspaceId
+      : undefined;
+    logger.warn({ safeErrorCode: code }, 'LinkedIn OAuth callback did not complete');
+    const workspaceContext = workspaceId ? `&workspaceId=${encodeURIComponent(workspaceId)}` : '';
+    redirectToFrontend(
+      response,
+      `linkedin=error&reason=${encodeURIComponent(code)}${workspaceContext}`,
+      'LinkedIn',
+      '/settings/marketing-integrations',
+    );
+  }
+};
+
 export const syncConnection: RequestHandler = async (request, response, next) => {
   try {
     const data = await socialService.syncSocialConnection(
@@ -169,6 +208,19 @@ export const connectionMediaItems: RequestHandler = async (request, response, ne
   }
 };
 
+export const connectionLinkedInOrganizations: RequestHandler = async (request, response, next) => {
+  try {
+    const data = await socialService.getWorkspaceLinkedInOrganizations(
+      requireUserId(request),
+      getWorkspaceId(request),
+      getConnectionId(request),
+    );
+    response.json({ success: true, data, message: 'LinkedIn organizations retrieved successfully' });
+  } catch (error) {
+    next(error);
+  }
+};
+
 export const disconnectConnection: RequestHandler = async (request, response, next) => {
   try {
     await socialService.disconnectSocialConnection(
@@ -199,13 +251,18 @@ function getConnectionId(request: Parameters<RequestHandler>[0]): string {
   return request.params.connectionId;
 }
 
-function redirectToFrontend(response: Parameters<RequestHandler>[1], query: string, platform: string): void {
+function redirectToFrontend(
+  response: Parameters<RequestHandler>[1],
+  query: string,
+  platform: string,
+  pathname = '/websites',
+): void {
   if (!env.FRONTEND_BASE_URL) {
     response.status(200).json({ success: false, message: `${platform} authorization completed, but frontend URL is not configured` });
     return;
   }
   try {
-    const url = new URL('/websites', env.FRONTEND_BASE_URL);
+    const url = new URL(pathname, env.FRONTEND_BASE_URL);
     const params = new URLSearchParams(query);
     for (const [key, value] of params) url.searchParams.set(key, value);
     response.redirect(url.toString());

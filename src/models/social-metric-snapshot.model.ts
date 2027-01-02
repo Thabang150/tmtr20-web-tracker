@@ -14,6 +14,7 @@ export interface SocialMetricSnapshot {
   periodEnd?: Date;
   granularity?: string;
   capturedAt: Date;
+  expiresAt?: Date;
   providerMetricIdentifier: string;
   createdAt: Date;
 }
@@ -22,7 +23,7 @@ const socialMetricSnapshotSchema = new Schema<SocialMetricSnapshot, Model<Social
   {
     workspaceId: { type: Schema.Types.ObjectId, ref: 'BusinessWorkspace', required: true, index: true },
     connectionId: { type: Schema.Types.ObjectId, ref: 'SocialAccountConnection', required: true, index: true },
-    platform: { type: String, enum: ['instagram', 'youtube', 'facebook', 'tiktok'], required: true },
+    platform: { type: String, enum: ['instagram', 'youtube', 'facebook', 'tiktok', 'linkedin'], required: true },
     scope: { type: String, enum: ['account', 'media'], required: true },
     scopeId: { type: String, required: true, trim: true, maxlength: 200 },
     metricName: { type: String, required: true, trim: true, maxlength: 100 },
@@ -32,6 +33,7 @@ const socialMetricSnapshotSchema = new Schema<SocialMetricSnapshot, Model<Social
     periodEnd: { type: Date },
     granularity: { type: String, trim: true, maxlength: 100 },
     capturedAt: { type: Date, required: true },
+    expiresAt: { type: Date },
     providerMetricIdentifier: { type: String, required: true, trim: true, maxlength: 200 },
   },
   { timestamps: { createdAt: true, updatedAt: false } },
@@ -46,6 +48,7 @@ socialMetricSnapshotSchema.index({
   periodEnd: 1,
   providerMetricIdentifier: 1,
 }, { unique: true });
+socialMetricSnapshotSchema.index({ expiresAt: 1 }, { expireAfterSeconds: 0, sparse: true });
 
 export const SocialMetricSnapshotModel = model<SocialMetricSnapshot>(
   'SocialMetricSnapshot',

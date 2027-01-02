@@ -55,6 +55,14 @@ const envSchema = z.object({
     (value) => (value === '' ? undefined : value),
     z.string().url().optional(),
   ),
+  LINKEDIN_CLIENT_ID: optionalString,
+  LINKEDIN_CLIENT_SECRET: optionalString,
+  LINKEDIN_OAUTH_CALLBACK_URL: z.preprocess(
+    (value) => (value === '' ? undefined : value),
+    z.string().url().optional(),
+  ),
+  LINKEDIN_ADDITIONAL_SCOPES: optionalString,
+  LINKEDIN_API_VERSION: optionalString,
   SOCIAL_TOKEN_ENCRYPTION_KEY: optionalString,
 }).superRefine((configuration, context) => {
   const storageValues = [
@@ -119,8 +127,55 @@ const envSchema = z.object({
       path: ['TIKTOK_CLIENT_KEY'],
     });
   }
+  const linkedinValues = [
+    configuration.LINKEDIN_CLIENT_ID,
+    configuration.LINKEDIN_CLIENT_SECRET,
+    configuration.LINKEDIN_OAUTH_CALLBACK_URL,
+  ];
+  if (linkedinValues.some(Boolean) && linkedinValues.some((value) => !value)) {
+    context.addIssue({
+      code: z.ZodIssueCode.custom,
+      message: 'LinkedIn client ID, client secret and callback URL must be configured together',
+      path: ['LINKEDIN_CLIENT_ID'],
+    });
+  }
+  const allowedLinkedInScopes = new Set([
+    'r_organization_social',
+    'r_organization_followers',
+    'rw_organization_admin',
+    'r_member_profileAnalytics',
+    'r_member_postAnalytics',
+  ]);
+  const linkedinAdditionalScopes = configuration.LINKEDIN_ADDITIONAL_SCOPES?.split(/\s+/).filter(Boolean) ?? [];
+  for (const scope of linkedinAdditionalScopes) {
+    if (!allowedLinkedInScopes.has(scope)) {
+      context.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: 'LinkedIn additional scopes must be explicitly approved read/analytics scopes',
+        path: ['LINKEDIN_ADDITIONAL_SCOPES'],
+      });
+      break;
+    }
+  }
+  if (configuration.LINKEDIN_API_VERSION && !/^\d{6}$/.test(configuration.LINKEDIN_API_VERSION)) {
+    context.addIssue({
+      code: z.ZodIssueCode.custom,
+      message: 'LINKEDIN_API_VERSION must use the YYYYMM format',
+      path: ['LINKEDIN_API_VERSION'],
+    });
+  }
   if (
-    (instagramValues.every(Boolean) || youtubeValues.every(Boolean) || facebookValues.every(Boolean) || tiktokValues.every(Boolean)) &&
+    linkedinAdditionalScopes.length > 0 &&
+    (!configuration.LINKEDIN_API_VERSION || !linkedinValues.every(Boolean))
+  ) {
+    context.addIssue({
+      code: z.ZodIssueCode.custom,
+      message: 'LinkedIn Community Management scopes require LinkedIn credentials and LINKEDIN_API_VERSION',
+      path: ['LINKEDIN_API_VERSION'],
+    });
+  }
+  if (
+    (instagramValues.every(Boolean) || youtubeValues.every(Boolean) || facebookValues.every(Boolean) || tiktokValues.every(Boolean) || linkedinValues.every(Boolean)) &&
     !configuration.SOCIAL_TOKEN_ENCRYPTION_KEY
   ) {
     context.addIssue({
@@ -130,7 +185,7 @@ const envSchema = z.object({
     });
   }
   const socialIntegrationConfigured =
-    instagramValues.some(Boolean) || youtubeValues.some(Boolean) || facebookValues.some(Boolean) || tiktokValues.some(Boolean);
+    instagramValues.some(Boolean) || youtubeValues.some(Boolean) || facebookValues.some(Boolean) || tiktokValues.some(Boolean) || linkedinValues.some(Boolean);
   if (socialIntegrationConfigured && configuration.SOCIAL_TOKEN_ENCRYPTION_KEY) {
     const encodedKey = configuration.SOCIAL_TOKEN_ENCRYPTION_KEY;
     const key = /^[a-f0-9]{64}$/i.test(encodedKey)
@@ -186,6 +241,17 @@ const envSchema = z.object({
       code: z.ZodIssueCode.custom,
       message: 'TIKTOK_OAUTH_CALLBACK_URL must use HTTPS in production',
       path: ['TIKTOK_OAUTH_CALLBACK_URL'],
+    });
+  }
+  if (
+    configuration.NODE_ENV === 'production' &&
+    configuration.LINKEDIN_OAUTH_CALLBACK_URL &&
+    new URL(configuration.LINKEDIN_OAUTH_CALLBACK_URL).protocol !== 'https:'
+  ) {
+    context.addIssue({
+      code: z.ZodIssueCode.custom,
+      message: 'LINKEDIN_OAUTH_CALLBACK_URL must use HTTPS in production',
+      path: ['LINKEDIN_OAUTH_CALLBACK_URL'],
     });
   }
 });

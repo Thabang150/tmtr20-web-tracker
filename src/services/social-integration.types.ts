@@ -1,4 +1,4 @@
-export type SocialPlatform = 'instagram' | 'youtube' | 'facebook' | 'tiktok';
+export type SocialPlatform = 'instagram' | 'youtube' | 'facebook' | 'tiktok' | 'linkedin';
 
 export type SocialAuthorizationUrl = {
   url: string;
@@ -41,6 +41,7 @@ export type SocialMetric = {
 
 export type SocialMediaItem = {
   platformMediaId: string;
+  organizationUrn?: string;
   mediaType?: string;
   mediaProductType?: string;
   permalink?: string;
@@ -63,7 +64,7 @@ export interface SocialPlatformAdapter {
   refreshCredentials(credentials: SocialCredentials): Promise<SocialCredentials>;
   identifyAccount(credentials: SocialCredentials): Promise<SocialAccountProfile>;
   getAccountMetrics(credentials: SocialCredentials, accountId: string): Promise<SocialMetric[]>;
-  getMedia?(credentials: SocialCredentials, accountId: string): Promise<SocialMediaItem[]>;
+  getMedia?(credentials: SocialCredentials, accountId: string, accountType?: string): Promise<SocialMediaItem[]>;
   getMediaMetrics?(credentials: SocialCredentials, mediaId: string, mediaProductType?: string): Promise<SocialMetric[]>;
   revoke(credentials: SocialCredentials): Promise<void>;
   normalizeError(error: unknown): { code: string; retryable: boolean };

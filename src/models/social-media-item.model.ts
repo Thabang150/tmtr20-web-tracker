@@ -6,6 +6,7 @@ export interface SocialMediaItemRecord {
   connectionId: Types.ObjectId;
   platform: SocialPlatform;
   platformMediaId: string;
+  organizationUrn?: string;
   publishedAt?: Date;
   title?: string;
   description?: string;
@@ -23,8 +24,9 @@ const socialMediaItemSchema = new Schema<SocialMediaItemRecord, Model<SocialMedi
   {
     workspaceId: { type: Schema.Types.ObjectId, ref: 'BusinessWorkspace', required: true, index: true },
     connectionId: { type: Schema.Types.ObjectId, ref: 'SocialAccountConnection', required: true, index: true },
-    platform: { type: String, enum: ['instagram', 'youtube', 'facebook', 'tiktok'], required: true },
+    platform: { type: String, enum: ['instagram', 'youtube', 'facebook', 'tiktok', 'linkedin'], required: true },
     platformMediaId: { type: String, required: true, trim: true, maxlength: 200 },
+    organizationUrn: { type: String, trim: true, maxlength: 100 },
     publishedAt: { type: Date },
     title: { type: String, trim: true, maxlength: 500 },
     description: { type: String, trim: true, maxlength: 2000 },

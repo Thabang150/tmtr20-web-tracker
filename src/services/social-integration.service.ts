@@ -9,10 +9,13 @@ import { SocialAccountConnectionModel } from '../models/social-account-connectio
 import { SocialMetricSnapshotModel } from '../models/social-metric-snapshot.model.js';
 import { SocialMediaItemModel } from '../models/social-media-item.model.js';
 import { SocialSyncRunModel } from '../models/social-sync-run.model.js';
+import { LinkedInOrganizationModel } from '../models/linkedin-organization.model.js';
+import { LinkedInOrganizationProfileModel } from '../models/linkedin-organization-profile.model.js';
 import { InstagramAdapter } from './instagram-adapter.js';
 import { YouTubeAdapter } from './youtube-adapter.js';
 import { FacebookAdapter } from './facebook-adapter.js';
 import { TikTokAdapter, TIKTOK_REQUESTED_SCOPES } from './tiktok-adapter.js';
+import { getRequestedScopes, LinkedInAdapter, requireLinkedInConfiguration } from './linkedin-adapter.js';
 import { decryptSocialCredentials, encryptSocialCredentials } from '../utils/social-credentials.js';
 import { hashToken } from '../utils/token.utils.js';
 import { logger } from '../config/logger.js';
@@ -26,10 +29,14 @@ import type {
 } from './social-integration.types.js';
 
 const STATE_TTL_MS = 10 * 60 * 1000;
+const LINKEDIN_ORGANIZATION_PROFILE_TTL_MS = 30 * 24 * 60 * 60 * 1000;
+const LINKEDIN_MEMBER_ANALYTICS_TTL_MS = 48 * 60 * 60 * 1000;
+const LINKEDIN_ORGANIZATION_ANALYTICS_TTL_MS = 365 * 24 * 60 * 60 * 1000;
 const instagramAdapter = new InstagramAdapter();
 const youtubeAdapter = new YouTubeAdapter();
 const facebookAdapter = new FacebookAdapter();
 const tiktokAdapter = new TikTokAdapter();
+const linkedinAdapter = new LinkedInAdapter();
 
 export async function listWorkspaceSocialConnections(userId: string, workspaceId: string) {
   await assertWorkspaceReadAccess(userId, workspaceId);
@@ -102,6 +109,232 @@ export async function initiateTikTokConnection(userId: string, workspaceId: stri
   });
   logger.info({ platform: 'tiktok', stage: 'oauth_state_created' }, 'TikTok OAuth state created');
   return { authorizationUrl: authorization.url };
+}
+
+export async function initiateLinkedInConnection(userId: string, workspaceId: string) {
+  requireLinkedInConfiguration();
+  await assertWorkspaceManagementAccess(userId, workspaceId);
+  const authorization = await linkedinAdapter.createAuthorizationUrl(workspaceId, userId);
+  await SocialOAuthStateModel.create({
+    stateHash: hashToken(authorization.state),
+    workspaceId: new Types.ObjectId(workspaceId),
+    userId: new Types.ObjectId(userId),
+    platform: 'linkedin',
+    expiresAt: new Date(Date.now() + STATE_TTL_MS),
+  });
+  logger.info({ platform: 'linkedin', stage: 'oauth_state_created' }, 'LinkedIn OAuth state created');
+  return { authorizationUrl: authorization.url };
+}
+
+export async function handleLinkedInCallback(state: string, code?: string, authorizationError?: string) {
+  const stateRecord = await consumeOAuthState(state, 'linkedin');
+  const workspaceId = stateRecord.workspaceId.toString();
+  const userId = stateRecord.userId.toString();
+  let callbackStage = 'workspace_permission_check';
+  try {
+    await assertWorkspaceManagementAccess(userId, workspaceId);
+    if (authorizationError) {
+      throw new AppError(400, 'LINKEDIN_AUTHORIZATION_FAILED', 'LinkedIn authorization was not completed');
+    }
+    if (!code) {
+      throw new AppError(400, 'LINKEDIN_AUTHORIZATION_FAILED', 'LinkedIn did not return an authorization code');
+    }
+
+    callbackStage = 'token_exchange';
+    const credentials = await linkedinAdapter.exchangeCode(code);
+    logger.info({
+      platform: 'linkedin',
+      stage: callbackStage,
+      grantedPermissionCount: credentials.grantedPermissions?.length ?? 0,
+      refreshTokenAvailable: Boolean(credentials.refreshToken),
+    }, 'LinkedIn OAuth token exchange succeeded');
+
+    callbackStage = 'member_profile_discovery';
+    const profile = await linkedinAdapter.identifyAccount(credentials);
+    logger.info({ platform: 'linkedin', stage: callbackStage }, 'LinkedIn member identity verified');
+
+    callbackStage = 'connection_lookup';
+    const filter = {
+      workspaceId: stateRecord.workspaceId,
+      platform: 'linkedin' as const,
+      platformAccountId: profile.platformAccountId,
+    };
+    const existing = await SocialAccountConnectionModel.findOne(filter).select('+encryptedCredentials');
+    const priorCredentials = existing?.encryptedCredentials
+      ? decryptSocialCredentials(existing.encryptedCredentials)
+      : undefined;
+    const persistedCredentials: SocialCredentials = {
+      ...credentials,
+      refreshToken: credentials.refreshToken ?? priorCredentials?.refreshToken,
+      refreshTokenExpiresAt: credentials.refreshTokenExpiresAt ?? priorCredentials?.refreshTokenExpiresAt,
+    };
+    const now = new Date();
+    const profileUpdates = socialProfileUpdates(profile);
+    callbackStage = 'credential_encryption';
+    const encryptedCredentials = encryptSocialCredentials(persistedCredentials);
+    callbackStage = 'connection_persistence';
+    let connection;
+    try {
+      connection = await SocialAccountConnectionModel.findOneAndUpdate(
+        filter,
+        {
+          $set: {
+            ...filter,
+            ...profileUpdates.set,
+            encryptedCredentials,
+            credentialsKeyVersion: 1,
+            grantedPermissions: credentials.grantedPermissions ?? [],
+            requestedPermissions: getRequestedScopes(),
+            verifiedPermissions: credentials.grantedPermissions ?? [],
+            status: 'CONNECTED',
+            accessTokenExpiresAt: credentials.expiresAt,
+            refreshTokenExpiresAt: persistedCredentials.refreshTokenExpiresAt,
+            lastConnectedAt: now,
+            tokenIssuedAt: now,
+            tokenRefreshedAt: now,
+          },
+          $unset: {
+            ...profileUpdates.unset,
+            disconnectedAt: '',
+            lastSafeErrorCode: '',
+            tokenRefreshLeaseId: '',
+            tokenRefreshLeaseExpiresAt: '',
+          },
+        },
+        { upsert: true, new: true },
+      );
+    } catch (error) {
+      if (!isDuplicateKeyError(error)) throw error;
+      connection = await SocialAccountConnectionModel.findOneAndUpdate(
+        filter,
+        {
+          $set: {
+            ...profileUpdates.set,
+            encryptedCredentials,
+            credentialsKeyVersion: 1,
+            grantedPermissions: credentials.grantedPermissions ?? [],
+            requestedPermissions: getRequestedScopes(),
+            verifiedPermissions: credentials.grantedPermissions ?? [],
+            status: 'CONNECTED',
+            accessTokenExpiresAt: credentials.expiresAt,
+            refreshTokenExpiresAt: persistedCredentials.refreshTokenExpiresAt,
+            lastConnectedAt: now,
+            tokenIssuedAt: now,
+            tokenRefreshedAt: now,
+          },
+          $unset: {
+            ...profileUpdates.unset,
+            disconnectedAt: '',
+            lastSafeErrorCode: '',
+            tokenRefreshLeaseId: '',
+            tokenRefreshLeaseExpiresAt: '',
+          },
+        },
+        { new: true },
+      );
+      if (!connection) throw error;
+    }
+    logger.info({
+      platform: 'linkedin',
+      stage: callbackStage,
+      updatedExisting: Boolean(existing),
+    }, 'LinkedIn member connection persisted');
+
+    callbackStage = 'organization_discovery';
+    if (credentials.grantedPermissions?.includes('rw_organization_admin')) {
+      try {
+        const discovery = await linkedinAdapter.listAdministeredOrganizations(credentials);
+        const organizations = discovery.organizations;
+        await LinkedInOrganizationModel.updateMany(
+          { workspaceId: stateRecord.workspaceId, connectionId: connection._id },
+          { $set: { isAccessible: false } },
+        );
+        for (const organization of organizations) {
+          await LinkedInOrganizationModel.findOneAndUpdate(
+            {
+              workspaceId: stateRecord.workspaceId,
+              connectionId: connection._id,
+              organizationUrn: organization.organizationUrn,
+            },
+            {
+              $set: {
+                organizationId: organization.organizationId,
+                organizationUrn: organization.organizationUrn,
+                isAccessible: true,
+                lastDiscoveredAt: new Date(),
+              },
+            },
+            { upsert: true, new: true },
+          );
+          if (organization.name) {
+            await LinkedInOrganizationProfileModel.findOneAndUpdate(
+              {
+                workspaceId: stateRecord.workspaceId,
+                connectionId: connection._id,
+                organizationUrn: organization.organizationUrn,
+              },
+              {
+                $set: {
+                  workspaceId: stateRecord.workspaceId,
+                  connectionId: connection._id,
+                  organizationUrn: organization.organizationUrn,
+                  name: organization.name,
+                  vanityName: organization.vanityName,
+                  expiresAt: new Date(Date.now() + LINKEDIN_ORGANIZATION_PROFILE_TTL_MS),
+                },
+              },
+              { upsert: true, new: true },
+            );
+          }
+        }
+        await SocialAccountConnectionModel.updateOne(
+          { _id: connection._id, workspaceId: stateRecord.workspaceId },
+          discovery.discoveryTruncated
+            ? { $set: { lastSafeErrorCode: 'LINKEDIN_ORGANIZATION_DISCOVERY_LIMIT' } }
+            : { $unset: { lastSafeErrorCode: '' } },
+        );
+        logger.info({
+          platform: 'linkedin',
+          stage: callbackStage,
+          organizationCount: organizations.length,
+          organizationNamesLimited: discovery.organizationNamesTruncated,
+          discoveryTruncated: discovery.discoveryTruncated,
+        }, 'LinkedIn administered organizations discovered');
+      } catch (error) {
+        const safeErrorCode = normalizeSafeError(error, 'linkedin');
+        await SocialAccountConnectionModel.updateOne(
+          { _id: connection._id, workspaceId: stateRecord.workspaceId },
+          { $set: { lastSafeErrorCode: safeErrorCode } },
+        );
+        logger.warn({
+          platform: 'linkedin',
+          stage: callbackStage,
+          safeErrorCode,
+        }, 'LinkedIn organization discovery is unavailable; member connection remains active');
+      }
+    }
+    await auditWorkspace(stateRecord.workspaceId, stateRecord.userId, 'SOCIAL_CONNECTION_CONNECTED', {
+      platform: 'linkedin',
+      connectionId: connection._id.toString(),
+    });
+    return connection;
+  } catch (error) {
+    const safeErrorCode = normalizeSafeError(error, 'linkedin');
+    logger.warn({
+      platform: 'linkedin',
+      stage: callbackStage,
+      safeErrorCode,
+      ...safePersistenceErrorDetails(error),
+    }, 'LinkedIn OAuth callback did not complete');
+    await auditWorkspace(stateRecord.workspaceId, stateRecord.userId, 'SOCIAL_CONNECTION_FAILED', {
+      platform: 'linkedin',
+      stage: callbackStage,
+      safeErrorCode,
+    });
+    if (error instanceof Error) Object.assign(error, { workspaceId });
+    if (error instanceof AppError) throw error;
+    throw new AppError(502, safeErrorCode, 'LinkedIn account connection could not be completed');
+  }
 }
 
 export async function handleInstagramCallback(state: string, code?: string, providerError?: string) {
@@ -621,13 +854,49 @@ export async function disconnectSocialConnection(userId: string, workspaceId: st
         status: 'DISCONNECTED',
         disconnectedAt: new Date(),
       },
-      $unset: { encryptedCredentials: '' },
+      $unset: {
+        encryptedCredentials: '',
+        ...(connection.platform === 'linkedin'
+          ? { accountName: '', profileImageUrl: '', lastSafeErrorCode: '' }
+          : {}),
+      },
     },
   );
   await auditWorkspace(connection.workspaceId, new Types.ObjectId(userId), 'SOCIAL_DISCONNECTED', {
     platform: connection.platform,
     connectionId: connection._id.toString(),
   });
+  if (connection.platform === 'linkedin') {
+    try {
+      await Promise.all([
+        SocialMetricSnapshotModel.deleteMany({
+          workspaceId: connection.workspaceId,
+          connectionId: connection._id,
+          platform: 'linkedin',
+        }),
+        SocialMediaItemModel.deleteMany({
+          workspaceId: connection.workspaceId,
+          connectionId: connection._id,
+          platform: 'linkedin',
+        }),
+        LinkedInOrganizationModel.deleteMany({
+          workspaceId: connection.workspaceId,
+          connectionId: connection._id,
+        }),
+        LinkedInOrganizationProfileModel.deleteMany({
+          workspaceId: connection.workspaceId,
+          connectionId: connection._id,
+        }),
+      ]);
+    } catch (error) {
+      logger.error({
+        platform: 'linkedin',
+        stage: 'disconnect_data_deletion',
+        ...safePersistenceErrorDetails(error),
+      }, 'LinkedIn data deletion did not complete');
+      throw new AppError(500, 'LINKEDIN_DATA_DELETION_FAILED', 'LinkedIn data deletion could not be completed');
+    }
+  }
 }
 
 export async function getWorkspaceSocialMetrics(userId: string, workspaceId: string, connectionId: string) {
@@ -640,6 +909,10 @@ export async function getWorkspaceSocialMetrics(userId: string, workspaceId: str
   return SocialMetricSnapshotModel.find({
     workspaceId: new Types.ObjectId(workspaceId),
     connectionId: connection._id,
+    $or: [
+      { platform: { $ne: 'linkedin' } },
+      { platform: 'linkedin', expiresAt: { $gt: new Date() } },
+    ],
   }).sort({ capturedAt: -1 }).lean();
 }
 
@@ -651,11 +924,11 @@ export async function getWorkspaceSocialMediaItems(userId: string, workspaceId: 
     workspaceId: workspaceObjectId,
   }).lean();
   if (!connection) throw new AppError(404, 'SOCIAL_CONNECTION_NOT_FOUND', 'Social connection not found');
-  if (connection.platform !== 'tiktok') return [];
+  if (connection.platform !== 'tiktok' && connection.platform !== 'linkedin') return [];
   const mediaItems = await SocialMediaItemModel.find({
     workspaceId: workspaceObjectId,
     connectionId: connection._id,
-    platform: 'tiktok',
+    platform: connection.platform,
   }).sort({ publishedAt: -1, lastObservedAt: -1 }).lean();
   const now = Date.now();
   return mediaItems.map(({ coverImageUrl, coverImageExpiresAt, ...item }) => ({
@@ -666,6 +939,38 @@ export async function getWorkspaceSocialMediaItems(userId: string, workspaceId: 
   }));
 }
 
+export async function getWorkspaceLinkedInOrganizations(
+  userId: string,
+  workspaceId: string,
+  connectionId: string,
+) {
+  await assertWorkspaceReadAccess(userId, workspaceId);
+  const connection = await SocialAccountConnectionModel.findOne({
+    _id: connectionId,
+    workspaceId: new Types.ObjectId(workspaceId),
+    platform: 'linkedin',
+  }).lean();
+  if (!connection) throw new AppError(404, 'SOCIAL_CONNECTION_NOT_FOUND', 'LinkedIn connection not found');
+  const organizations = await LinkedInOrganizationModel.find({
+    workspaceId: new Types.ObjectId(workspaceId),
+    connectionId: connection._id,
+  }).sort({ isAccessible: -1, organizationId: 1 }).lean();
+  const profiles = await LinkedInOrganizationProfileModel.find({
+    workspaceId: new Types.ObjectId(workspaceId),
+    connectionId: connection._id,
+    expiresAt: { $gt: new Date() },
+  }).lean();
+  const profilesByUrn = new Map(profiles.map((profile) => [profile.organizationUrn, profile]));
+  return organizations.map((organization) => {
+    const profile = profilesByUrn.get(organization.organizationUrn);
+    return {
+      ...organization,
+      name: profile?.name ?? `LinkedIn organization ${organization.organizationId}`,
+      ...(profile?.vanityName ? { vanityName: profile.vanityName } : {}),
+    };
+  });
+}
+
 async function runSocialSync(workspaceId: string, connectionId: string, actorUserId: string) {
   const connection = await SocialAccountConnectionModel.findById(connectionId).select('+encryptedCredentials');
   if (!connection || connection.workspaceId.toString() !== workspaceId) {
@@ -674,13 +979,15 @@ async function runSocialSync(workspaceId: string, connectionId: string, actorUse
   const platform = connection.platform;
   const adapter = getAdapter(platform);
   if (
-    (platform === 'youtube' || platform === 'facebook' || platform === 'tiktok') &&
+    (platform === 'youtube' || platform === 'facebook' || platform === 'tiktok' || platform === 'linkedin') &&
     connection.status !== 'CONNECTED'
   ) {
     const code = platform === 'youtube'
       ? 'YOUTUBE_REAUTH_REQUIRED'
-      : platform === 'facebook' ? 'FACEBOOK_REAUTH_REQUIRED' : 'TIKTOK_REAUTH_REQUIRED';
-    const name = platform === 'youtube' ? 'YouTube' : platform === 'facebook' ? 'Facebook' : 'TikTok';
+      : platform === 'facebook' ? 'FACEBOOK_REAUTH_REQUIRED' : platform === 'tiktok'
+        ? 'TIKTOK_REAUTH_REQUIRED' : 'LINKEDIN_REAUTH_REQUIRED';
+    const name = platform === 'youtube' ? 'YouTube' : platform === 'facebook'
+      ? 'Facebook' : platform === 'tiktok' ? 'TikTok' : 'LinkedIn';
     throw new AppError(409, code, `Reconnect ${name} before syncing`);
   }
   const activeRun = await SocialSyncRunModel.findOne({
@@ -763,6 +1070,30 @@ async function runSocialSync(workspaceId: string, connectionId: string, actorUse
       } else if (platform === 'tiktok') {
         credentials = await refreshTikTokCredentials(connection, credentials);
         logger.info({ platform, stage: 'token_refresh_committed' }, 'TikTok access and refresh tokens rotated');
+      } else if (platform === 'linkedin') {
+        if (!credentials.refreshToken ||
+          (credentials.refreshTokenExpiresAt && credentials.refreshTokenExpiresAt <= new Date())) {
+          await SocialAccountConnectionModel.updateOne(
+            { _id: connection._id },
+            { $set: { status: 'REAUTH_REQUIRED', lastSafeErrorCode: 'LINKEDIN_REAUTH_REQUIRED' } },
+          );
+          throw providerError('LINKEDIN_REAUTH_REQUIRED');
+        }
+        credentials = await linkedinAdapter.refreshCredentials(credentials);
+        credentials.grantedPermissions ??= connection.grantedPermissions;
+        await SocialAccountConnectionModel.updateOne(
+          { _id: connection._id },
+          {
+            $set: {
+              encryptedCredentials: encryptSocialCredentials(credentials),
+              accessTokenExpiresAt: credentials.expiresAt,
+              refreshTokenExpiresAt: credentials.refreshTokenExpiresAt,
+              tokenRefreshedAt: new Date(),
+              grantedPermissions: credentials.grantedPermissions ?? [],
+              verifiedPermissions: credentials.grantedPermissions ?? [],
+            },
+          },
+        );
       } else {
         await SocialAccountConnectionModel.updateOne(
           { _id: connection._id },
@@ -794,14 +1125,18 @@ async function runSocialSync(workspaceId: string, connectionId: string, actorUse
     if (profile && profile.platformAccountId !== connection.platformAccountId) {
       const changedCode = platform === 'youtube'
         ? 'YOUTUBE_CHANNEL_CHANGED'
-        : platform === 'facebook' ? 'FACEBOOK_PAGE_CHANGED' : 'TIKTOK_ACCOUNT_IDENTITY_MISMATCH';
+        : platform === 'facebook'
+          ? 'FACEBOOK_PAGE_CHANGED'
+          : platform === 'linkedin'
+            ? 'LINKEDIN_ACCOUNT_IDENTITY_MISMATCH'
+            : 'TIKTOK_ACCOUNT_IDENTITY_MISMATCH';
       throw providerError(changedCode);
     }
     logger.info({
       workspaceId,
       connectionId: connection._id.toString(),
       platform,
-      ...(platform === 'facebook' || platform === 'tiktok'
+      ...(platform === 'facebook' || platform === 'tiktok' || platform === 'linkedin'
         ? {}
         : { platformAccountId: profile?.platformAccountId ?? connection.platformAccountId }),
     }, profile ? 'Social account identity verified for sync' : 'Using stored TikTok account identity for partial sync');
@@ -815,6 +1150,10 @@ async function runSocialSync(workspaceId: string, connectionId: string, actorUse
         );
         accountMetrics = result.value;
         credentials = result.credentials;
+      } else if (platform === 'linkedin') {
+        const result = await linkedinAdapter.getLinkedInMemberMetrics(credentials);
+        accountMetrics = result.metrics;
+        partialErrors.push(...result.errors);
       } else {
         accountMetrics = await adapter.getAccountMetrics(credentials, profile!.platformAccountId);
       }
@@ -835,6 +1174,9 @@ async function runSocialSync(workspaceId: string, connectionId: string, actorUse
     const accountRows = [...accountMetrics, ...(profile?.accountMetrics ?? []), ...(profile?.publicMetrics ?? [])]
       .map((metric) => metricRow(connection, 'account', accountId, metric));
     await persistMetricRows(accountRows);
+    const organizationRows = platform === 'linkedin'
+      ? await syncLinkedInOrganizations(connection, credentials, partialErrors)
+      : [];
     let mediaRows: ReturnType<typeof metricRow>[] = [];
     if (adapter.getMedia && adapter.getMediaMetrics) {
       let media: SocialMediaItem[] = [];
@@ -848,7 +1190,7 @@ async function runSocialSync(workspaceId: string, connectionId: string, actorUse
           media = result.value;
           credentials = result.credentials;
         } else {
-          media = await adapter.getMedia(credentials, profile!.platformAccountId);
+          media = await adapter.getMedia(credentials, profile!.platformAccountId, connection.accountType);
         }
       } catch (error) {
         if (platform !== 'tiktok') throw error;
@@ -857,7 +1199,7 @@ async function runSocialSync(workspaceId: string, connectionId: string, actorUse
         partialErrors.push(safeErrorCode);
         logger.warn({ platform, stage: 'video_list', safeErrorCode }, 'TikTok video data is unavailable');
       }
-      if (platform === 'tiktok' && media.length > 0) {
+      if ((platform === 'tiktok' || platform === 'linkedin') && media.length > 0) {
         await persistSocialMediaItems(connection, media);
       }
       for (const item of media) {
@@ -882,7 +1224,7 @@ async function runSocialSync(workspaceId: string, connectionId: string, actorUse
       }
     }
     await persistMetricRows(mediaRows);
-    const metricRows = [...accountRows, ...mediaRows];
+    const metricRows = [...accountRows, ...organizationRows, ...mediaRows];
     logger.info({
       workspaceId,
       connectionId: connection._id.toString(),
@@ -924,6 +1266,9 @@ async function runSocialSync(workspaceId: string, connectionId: string, actorUse
         ? safeErrorCode === 'FACEBOOK_REAUTH_REQUIRED' || safeErrorCode === 'FACEBOOK_PERMISSION_DENIED'
         : platform === 'tiktok'
           ? isFatalTikTokSyncError(safeErrorCode)
+          : platform === 'linkedin'
+            ? safeErrorCode === 'LINKEDIN_REAUTH_REQUIRED' ||
+              safeErrorCode === 'LINKEDIN_ACCOUNT_IDENTITY_MISMATCH'
           : true;
     await SocialAccountConnectionModel.updateOne(
       { _id: connection._id },
@@ -931,7 +1276,8 @@ async function runSocialSync(workspaceId: string, connectionId: string, actorUse
         $set: {
           status: requiresReauthorization
             ? 'REAUTH_REQUIRED'
-            : platform === 'youtube' || platform === 'facebook' || platform === 'tiktok' ? 'CONNECTED' : 'ERROR',
+            : platform === 'youtube' || platform === 'facebook' || platform === 'tiktok' || platform === 'linkedin'
+              ? 'CONNECTED' : 'ERROR',
           lastSafeErrorCode: safeErrorCode,
         },
       },
@@ -956,6 +1302,77 @@ async function runSocialSync(workspaceId: string, connectionId: string, actorUse
   }
 }
 
+async function syncLinkedInOrganizations(
+  connection: {
+    workspaceId: Types.ObjectId;
+    _id: Types.ObjectId;
+    platform: SocialPlatform;
+  },
+  credentials: SocialCredentials,
+  partialErrors: string[],
+): Promise<ReturnType<typeof metricRow>[]> {
+  if (!credentials.grantedPermissions?.includes('rw_organization_admin')) return [];
+  const organizations = await LinkedInOrganizationModel.find({
+    workspaceId: connection.workspaceId,
+    connectionId: connection._id,
+    isAccessible: true,
+  })
+    .sort({ lastSyncedAt: 1, _id: 1 })
+    .limit(5)
+    .lean();
+  const rows: ReturnType<typeof metricRow>[] = [];
+  for (const organization of organizations) {
+    try {
+      const result = await linkedinAdapter.getOrganizationMetrics(credentials, organization.organizationUrn);
+      rows.push(...result.metrics.map((metric) =>
+        metricRow(connection, 'account', organization.organizationUrn, metric),
+      ));
+      partialErrors.push(...result.errors);
+    } catch (error) {
+      const safeErrorCode = normalizeSafeError(error, 'linkedin');
+      partialErrors.push(safeErrorCode);
+      logger.warn({
+        platform: 'linkedin',
+        stage: 'organization_analytics',
+        safeErrorCode,
+      }, 'LinkedIn organization analytics are unavailable');
+    }
+
+    try {
+      const media = await linkedinAdapter.getMedia(credentials, organization.organizationUrn, 'ORGANIZATION');
+      if (media.length > 0) {
+        await persistSocialMediaItems(connection, media);
+        for (const item of media) {
+          rows.push(...(item.metrics ?? []).map((metric) =>
+            metricRow(connection, 'media', item.platformMediaId, metric),
+          ));
+        }
+      }
+    } catch (error) {
+      const safeErrorCode = normalizeSafeError(error, 'linkedin');
+      partialErrors.push(safeErrorCode);
+      logger.warn({
+        platform: 'linkedin',
+        stage: 'organization_posts',
+        safeErrorCode,
+      }, 'LinkedIn organization posts or post metrics are unavailable');
+    }
+    await LinkedInOrganizationModel.updateOne(
+      { _id: organization._id, workspaceId: connection.workspaceId, connectionId: connection._id },
+      { $set: { lastSyncedAt: new Date() } },
+    );
+  }
+  if (organizations.length > 0) {
+    logger.info({
+      platform: 'linkedin',
+      stage: 'organization_sync',
+      selectedOrganizationCount: organizations.length,
+      metricCount: rows.length,
+    }, 'LinkedIn organization sync completed');
+  }
+  return rows;
+}
+
 function metricRow(
   connection: { workspaceId: Types.ObjectId; _id: Types.ObjectId; platform: SocialPlatform },
   scope: 'account' | 'media',
@@ -969,6 +1386,12 @@ function metricRow(
     capturedAt.getUTCDate(),
   ));
   const isCurrentStatistic = metric.granularity === 'current_public_statistic';
+  const isCumulativeObservation = metric.granularity === 'cumulative_observation';
+  const linkedinRetentionMs = connection.platform === 'linkedin'
+    ? scopeId.startsWith('member:')
+      ? LINKEDIN_MEMBER_ANALYTICS_TTL_MS
+      : LINKEDIN_ORGANIZATION_ANALYTICS_TTL_MS
+    : undefined;
   return {
     workspaceId: connection.workspaceId,
     connectionId: connection._id,
@@ -978,12 +1401,15 @@ function metricRow(
     metricName: metric.name,
     metricValue: metric.value,
     metricUnit: metric.unit,
-    periodStart: metric.periodStart ?? (isCurrentStatistic ? currentDayStart : undefined),
+    periodStart: metric.periodStart ?? (isCurrentStatistic
+      ? currentDayStart
+      : isCumulativeObservation ? capturedAt : undefined),
     periodEnd: metric.periodEnd ?? (isCurrentStatistic
       ? new Date(currentDayStart.getTime() + 24 * 60 * 60 * 1000 - 1)
-      : undefined),
+      : isCumulativeObservation ? capturedAt : undefined),
     granularity: metric.granularity,
     capturedAt,
+    ...(linkedinRetentionMs ? { expiresAt: new Date(capturedAt.getTime() + linkedinRetentionMs) } : {}),
     providerMetricIdentifier: metric.providerIdentifier,
   };
 }
@@ -1055,6 +1481,7 @@ async function persistSocialMediaItems(
             connectionId: connection._id,
             platform: connection.platform,
             platformMediaId: item.platformMediaId,
+            ...(item.organizationUrn ? { organizationUrn: item.organizationUrn } : {}),
             ...(item.timestamp ? { publishedAt: item.timestamp } : {}),
             ...(item.title !== undefined ? { title: item.title } : {}),
             ...(item.description !== undefined ? { description: item.description } : {}),
@@ -1333,6 +1760,7 @@ function getAdapter(platform: SocialPlatform): SocialPlatformAdapter {
   if (platform === 'youtube') return youtubeAdapter;
   if (platform === 'facebook') return facebookAdapter;
   if (platform === 'tiktok') return tiktokAdapter;
+  if (platform === 'linkedin') return linkedinAdapter;
   return instagramAdapter;
 }
 
@@ -1363,6 +1791,10 @@ function normalizeSafeError(error: unknown, platform: SocialPlatform = 'instagra
     const errorCode = String((error as { code?: unknown }).code ?? '');
     if (/^[A-Z0-9_]{1,100}$/.test(errorCode)) return errorCode;
   }
+  if (platform === 'linkedin' && error && typeof error === 'object' && 'code' in error) {
+    const errorCode = String((error as { code?: unknown }).code ?? '');
+    if (/^LINKEDIN_[A-Z0-9_]{1,100}$/.test(errorCode)) return errorCode;
+  }
   const adapter = getAdapter(platform);
   const normalized = adapter.normalizeError(error).code;
   if (/^[A-Z0-9_]{1,100}$/.test(normalized)) return normalized;
@@ -1371,6 +1803,7 @@ function normalizeSafeError(error: unknown, platform: SocialPlatform = 'instagra
     if (/^[A-Z0-9_]{1,100}$/.test(code)) return code;
   }
   if (platform === 'youtube') return 'YOUTUBE_API_ERROR';
+  if (platform === 'linkedin') return 'LINKEDIN_API_ERROR';
   return platform === 'facebook' ? 'FACEBOOK_GRAPH_API_ERROR' : 'INSTAGRAM_API_ERROR';
 }
 

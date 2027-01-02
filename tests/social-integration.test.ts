@@ -8,6 +8,10 @@ process.env.YOUTUBE_OAUTH_CALLBACK_URL ??= 'https://tmtr20-web-tracker.onrender.
 process.env.FACEBOOK_APP_ID ??= 'test-facebook-app-id';
 process.env.FACEBOOK_APP_SECRET ??= 'test-facebook-app-secret';
 process.env.FACEBOOK_OAUTH_CALLBACK_URL ??= 'https://tmtr20-web-tracker.onrender.com/api/social/oauth/facebook/callback';
+process.env.LINKEDIN_CLIENT_ID ??= 'test-linkedin-client-id';
+process.env.LINKEDIN_CLIENT_SECRET ??= 'test-linkedin-client-secret';
+process.env.LINKEDIN_OAUTH_CALLBACK_URL ??= 'https://tmtr20-web-tracker.onrender.com/api/social/oauth/linkedin/callback';
+process.env.LINKEDIN_ADDITIONAL_SCOPES ??= '';
 process.env.SOCIAL_TOKEN_ENCRYPTION_KEY ??=
   '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef';
 
@@ -126,6 +130,103 @@ test('YouTube authorization uses Google OAuth with only read-only scopes and off
   ]);
   assert.equal(url.searchParams.get('state'), authorization.state);
   assert.ok(authorization.state.length >= 40);
+});
+
+test('LinkedIn authorization uses OIDC-only defaults and cryptographically random state', async () => {
+  const { LinkedInAdapter } = await import('../src/services/linkedin-adapter.js');
+  const adapter = new LinkedInAdapter();
+  const authorization = await adapter.createAuthorizationUrl('workspace-id', 'user-id');
+  const url = new URL(authorization.url);
+  assert.equal(url.origin, 'https://www.linkedin.com');
+  assert.equal(url.pathname, '/oauth/v2/authorization');
+  assert.equal(url.searchParams.get('redirect_uri'), process.env.LINKEDIN_OAUTH_CALLBACK_URL);
+  assert.deepEqual(url.searchParams.get('scope')?.split(' '), ['openid', 'profile']);
+  assert.match(authorization.state, /^[a-f0-9]{64}$/);
+  assert.equal(url.searchParams.get('state'), authorization.state);
+  assert.notEqual(authorization.state, (await adapter.createAuthorizationUrl('workspace-id', 'user-id')).state);
+});
+
+test('LinkedIn callback persistence, organization retrieval and metric snapshots are workspace-scoped and idempotent', async () => {
+  const service = await readFile(
+    new URL('../src/services/social-integration.service.ts', import.meta.url),
+    'utf8',
+  );
+  const stateModel = await readFile(new URL('../src/models/social-oauth-state.model.ts', import.meta.url), 'utf8');
+  const accountModel = await readFile(new URL('../src/models/social-account-connection.model.ts', import.meta.url), 'utf8');
+  const orgModel = await readFile(new URL('../src/models/linkedin-organization.model.ts', import.meta.url), 'utf8');
+  const metricModel = await readFile(new URL('../src/models/social-metric-snapshot.model.ts', import.meta.url), 'utf8');
+  const routes = await readFile(new URL('../src/routes/social.routes.ts', import.meta.url), 'utf8');
+
+  assert.match(stateModel, /'linkedin'/);
+  assert.match(service, /consumeOAuthState\(state, 'linkedin'\)/);
+  assert.match(service, /platform: 'linkedin' as const/);
+  assert.match(service, /platformAccountId: profile\.platformAccountId/);
+  assert.match(service, /findOneAndUpdate\([\s\S]*?upsert: true/);
+  assert.match(accountModel, /workspaceId: 1, platform: 1, platformAccountId: 1[\s\S]*?unique: true/);
+  assert.match(orgModel, /workspaceId: 1, connectionId: 1, organizationUrn: 1[\s\S]*?unique: true/);
+  assert.match(metricModel, /connectionId: 1,[\s\S]*?scopeId: 1,[\s\S]*?unique: true/);
+  assert.match(service, /getWorkspaceLinkedInOrganizations/);
+  assert.match(service, /workspaceId: new Types\.ObjectId\(workspaceId\),\s*platform: 'linkedin'/);
+  assert.match(routes, /oauth\/linkedin\/callback/);
+  assert.match(routes, /linkedin-organizations/);
+  assert.doesNotMatch(accountModel, /\baccessToken\b|\brefreshToken\b/);
+});
+
+test('LinkedIn API versioning, read scopes and unavailable metric handling are explicit', async () => {
+  const adapter = await readFile(
+    new URL('../src/services/linkedin-adapter.ts', import.meta.url),
+    'utf8',
+  );
+  const frontendApi = await readFile(new URL('../../frontend/lib/api.ts', import.meta.url), 'utf8');
+  const dashboard = await readFile(
+    new URL('../../frontend/components/marketing-dashboard.tsx', import.meta.url),
+    'utf8',
+  );
+  const envExample = await readFile(new URL('../.env.example', import.meta.url), 'utf8');
+
+  assert.match(adapter, /'Linkedin-Version': version/);
+  assert.match(adapter, /LINKEDIN_API_VERSION/);
+  assert.match(adapter, /r_organization_social/);
+  assert.match(adapter, /r_member_profileAnalytics/);
+  assert.match(adapter, /r_member_postAnalytics/);
+  assert.doesNotMatch(adapter, /w_member_social|w_organization_social/);
+  assert.match(adapter, /if \(value !== undefined\)/);
+  assert.doesNotMatch(adapter, /metricValue:\s*0|value:\s*0/);
+  assert.match(frontendApi, /'linkedin'/);
+  assert.match(dashboard, /platform === 'linkedin'/);
+  assert.match(dashboard, /Member profile analytics/);
+  assert.match(envExample, /LINKEDIN_OAUTH_CALLBACK_URL=.*\/api\/social\/oauth\/linkedin\/callback/);
+});
+
+test('LinkedIn retention expires cached data and disconnect removes remaining snapshots', async () => {
+  const service = await readFile(
+    new URL('../src/services/social-integration.service.ts', import.meta.url),
+    'utf8',
+  );
+  const profileModel = await readFile(
+    new URL('../src/models/linkedin-organization-profile.model.ts', import.meta.url),
+    'utf8',
+  );
+  const integrationsPanel = await readFile(
+    new URL('../../frontend/components/marketing-integrations-panel.tsx', import.meta.url),
+    'utf8',
+  );
+  const snapshotModel = await readFile(
+    new URL('../src/models/social-metric-snapshot.model.ts', import.meta.url),
+    'utf8',
+  );
+
+  assert.match(service, /LINKEDIN_ORGANIZATION_PROFILE_TTL_MS = 30 \* 24 \* 60 \* 60 \* 1000/);
+  assert.match(service, /LINKEDIN_MEMBER_ANALYTICS_TTL_MS = 48 \* 60 \* 60 \* 1000/);
+  assert.match(service, /LINKEDIN_ORGANIZATION_ANALYTICS_TTL_MS = 365 \* 24 \* 60 \* 60 \* 1000/);
+  assert.match(service, /expiresAt: \{ \$gt: new Date\(\) \}/);
+  assert.match(service, /SocialMetricSnapshotModel\.deleteMany\([\s\S]*?platform: 'linkedin'/);
+  assert.match(service, /LinkedInOrganizationProfileModel\.deleteMany/);
+  assert.match(service, /platform === 'linkedin' && error[\s\S]*?LINKEDIN_\[A-Z0-9_\]/);
+  assert.match(service, /LINKEDIN_ACCOUNT_IDENTITY_MISMATCH/);
+  assert.match(integrationsPanel, /LINKEDIN_ACCOUNT_IDENTITY_MISMATCH/);
+  assert.match(profileModel, /expireAfterSeconds: 0/);
+  assert.match(snapshotModel, /expireAfterSeconds: 0/);
 });
 
 test('YouTube code exchange and refresh use the documented token endpoint and response fields', async () => {
@@ -298,7 +399,7 @@ test('YouTube OAuth state, workspace roles, duplicate-safe snapshots and histori
   assert.match(adapter, /invalid_grant[\s\S]*YOUTUBE_REAUTH_REQUIRED/);
   assert.match(service, /\$setOnInsert: row/);
   assert.match(snapshotModel, /\{ unique: true \}/);
-  assert.match(service, /async function disconnectSocialConnection[\s\S]*?updateOne\([\s\S]*status: 'DISCONNECTED'[\s\S]*\$unset: \{ encryptedCredentials: '' \}/);
+  assert.match(service, /async function disconnectSocialConnection[\s\S]*?updateOne\([\s\S]*status: 'DISCONNECTED'[\s\S]*\$unset:\s*\{[\s\S]*?encryptedCredentials: ''/);
   assert.match(routes, /oauth\/youtube\/callback/);
   assert.match(routes, /social\/youtube\/authorize/);
 });
@@ -434,7 +535,7 @@ test('Facebook callbacks and connections use the shared single-use workspace-sco
   );
   const stateModel = await readFile(new URL('../src/models/social-oauth-state.model.ts', import.meta.url), 'utf8');
   const routes = await readFile(new URL('../src/routes/social.routes.ts', import.meta.url), 'utf8');
-  assert.match(stateModel, /enum: \['instagram', 'youtube', 'facebook', 'tiktok'\]/);
+  assert.match(stateModel, /enum: \['instagram', 'youtube', 'facebook', 'tiktok', 'linkedin'\]/);
   assert.match(connectionModel, /workspaceId: 1, platform: 1, platformAccountId: 1[\s\S]*unique: true/);
   assert.match(service, /consumeOAuthState\(state, 'facebook'\)/);
   assert.match(service, /platform: 'facebook' as const,[\s\S]*platformAccountId: page\.id/);
